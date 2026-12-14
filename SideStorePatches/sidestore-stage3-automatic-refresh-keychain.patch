@@ -45,7 +45,7 @@ index 91e288a..93a4d72 100644
      {
          BackgroundServiceManager.ensureBackgroundServicesStarted()
 diff --git a/AltStore/Core/Components/Keychain.swift b/AltStore/Core/Components/Keychain.swift
-index bb4133f..8711f76 100644
+index bb4133f..e578c64 100644
 --- a/AltStore/Core/Components/Keychain.swift
 +++ b/AltStore/Core/Components/Keychain.swift
 @@ -44,9 +44,16 @@ public class Keychain
@@ -68,7 +68,7 @@ index bb4133f..8711f76 100644
      
      @KeychainItem(key: "appleIDEmailAddress")
      public var appleIDEmailAddress: String?
-@@ -175,3 +182,54 @@ public class Keychain
+@@ -175,3 +182,55 @@ public class Keychain
          debugLog("[Keychain] All Keychain items cleared.")
      }
  }
@@ -123,6 +123,7 @@ index bb4133f..8711f76 100644
 +        let plistData = data[start.lowerBound..<end.upperBound]
 +        return (try? PropertyListSerialization.propertyList(from: plistData, format: nil)) as? [String: Any]
 +    }
++}
 diff --git a/AltStore/Core/Extensions/UserDefaults+AltStore.swift b/AltStore/Core/Extensions/UserDefaults+AltStore.swift
 index 952ec4c..f5128ab 100644
 --- a/AltStore/Core/Extensions/UserDefaults+AltStore.swift
