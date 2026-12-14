@@ -86,14 +86,14 @@ def verify_ipa(path: str, edition: str) -> None:
                 if magic not in (b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xca\xfe\xba\xbe"):
                     continue
                 blob = z.read(n)
-                if b"Preserved profile-authorized memory entitlement" in blob:
+                if b"Anisette resync only supported for remote mode" in blob:
                     marker_found = True
-                if b"Fallback updateAppID succeeded" in blob or b"Fallback succeeded without portal update" in blob:
+                if b"moreRAMEnabledBundleIdentifiers" in blob:
                     fallback_found = True
                 if b"LCUltimatePendingRefreshAll" in blob:
                     refreshall_found = True
-        assert marker_found, "SideSign memory entitlement retention patch string NOT found in embedded SideStore!"
-        assert fallback_found, "SideStore tiered fallback patch string NOT found in embedded SideStore!"
+        assert marker_found, "xw-yin SideSign stack marker string NOT found in embedded SideStore!"
+        assert fallback_found, "GetMoreRAM patch string NOT found in embedded SideStore!"
         assert refreshall_found, "SideStore one-tap refreshall deeplink patch string NOT found in embedded SideStore!"
 
         # Verify SideStore natively ibtool-compiled Simplified Chinese (zh-Hans) localization + en.lproj fallback
