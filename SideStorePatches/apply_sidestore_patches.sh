@@ -1,8 +1,21 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Clones exact LiveContainer/SideStore@6c257acf + submodules (SideSign@752d1ef6)
-# and applies our source-level memory entitlement retention & tiered fallback patches.
+# Clones exact LiveContainer/SideStore@6c257acf + submodules (SideSign@752d1ef6,
+# minimuxer@f7799c48) and applies, in order:
+#   1. xw-yin SideSign full stack (auth fixes + memory trio:
+#      freeFeatures / injectedEntitlements / preserveAppEntitlements),
+#      superseding the former keep-memory-entitlements patch.
+#   2. minimuxer dual-stack loopback patch + xw-yin minimuxer 24-commit
+#      CoreDevice transport/heartbeat stack (zero file overlap).
+#   3. Ultimate refreshall deeplink + zh-Hans SwiftUI localization.
+#   4. xw-yin SideStore optimizations as patches: console log (50028f00),
+#      anisette offline catalog (ee0cdc00), minimuxer startup timeout
+#      (3953f6b5, adapted), self-app resigned ID (4ef5e75d), foreground
+#      reconnect (9a802621, adapted; must follow 3953f6b5), GetMoreRAM
+#      (adapted; needs the SideSign stack from step 1).
+# The former tiered portal fallback patch is dropped: GetMoreRAM's
+# free-team fallback in FetchProvisioningProfilesOperation supersedes it.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TARGET_DIR="${1:-SideStore-patched}"
@@ -22,16 +35,20 @@ git -C "$TARGET_DIR" checkout -q FETCH_HEAD
 echo "==> Initializing submodules (shallow)"
 git -C "$TARGET_DIR" submodule update --init --recursive --depth=1
 
+apply_patch() {
+  local dir="$1" patch="$2"
+  echo "==> Applying $(basename "$patch")"
+  git -C "$dir" apply --check "$SCRIPT_DIR/$patch"
+  git -C "$dir" apply "$SCRIPT_DIR/$patch"
+}
+
 ACTUAL_SIDESIGN="$(git -C "$TARGET_DIR/Dependencies/SideSign" rev-parse HEAD)"
 echo "==> SideSign HEAD: $ACTUAL_SIDESIGN"
 if [ "$ACTUAL_SIDESIGN" != "$EXPECTED_SIDESIGN_COMMIT" ]; then
   echo "ERROR: Expected SideSign commit $EXPECTED_SIDESIGN_COMMIT, got $ACTUAL_SIDESIGN" >&2
   exit 1
 fi
-
-echo "==> Applying SideSign memory entitlement retention patch"
-git -C "$TARGET_DIR/Dependencies/SideSign" apply --check "$SCRIPT_DIR/sidesign-752d1ef6-keep-memory-entitlements.patch"
-git -C "$TARGET_DIR/Dependencies/SideSign" apply "$SCRIPT_DIR/sidesign-752d1ef6-keep-memory-entitlements.patch"
+apply_patch "$TARGET_DIR/Dependencies/SideSign" sidesign-752d1ef6-to-030e7de-full.patch
 
 ACTUAL_MINIMUXER="$(git -C "$TARGET_DIR/Dependencies/minimuxer" rev-parse HEAD)"
 echo "==> minimuxer HEAD: $ACTUAL_MINIMUXER"
@@ -39,25 +56,21 @@ if [ "$ACTUAL_MINIMUXER" != "$EXPECTED_MINIMUXER_COMMIT" ]; then
   echo "ERROR: Expected minimuxer commit $EXPECTED_MINIMUXER_COMMIT, got $ACTUAL_MINIMUXER" >&2
   exit 1
 fi
+apply_patch "$TARGET_DIR/Dependencies/minimuxer" minimuxer-f7799c48-dualstack-loopback.patch
+apply_patch "$TARGET_DIR/Dependencies/minimuxer" minimuxer-f7799c48-to-d8965473-full.patch
 
-echo "==> Applying minimuxer dual-stack IPv6 + 10.7.0.1 loopback patch"
-git -C "$TARGET_DIR/Dependencies/minimuxer" apply --check "$SCRIPT_DIR/minimuxer-f7799c48-dualstack-loopback.patch"
-git -C "$TARGET_DIR/Dependencies/minimuxer" apply "$SCRIPT_DIR/minimuxer-f7799c48-dualstack-loopback.patch"
-
-echo "==> Applying SideStore tiered portal fallback & preservation patch"
-git -C "$TARGET_DIR" apply --check "$SCRIPT_DIR/sidestore-044bd72a-memory-entitlement-fallback.patch"
-git -C "$TARGET_DIR" apply "$SCRIPT_DIR/sidestore-044bd72a-memory-entitlement-fallback.patch"
-
-echo "==> Applying SideStore one-tap refreshall deeplink patch"
-git -C "$TARGET_DIR" apply --check "$SCRIPT_DIR/sidestore-044bd72a-refreshall-deeplink.patch"
-git -C "$TARGET_DIR" apply "$SCRIPT_DIR/sidestore-044bd72a-refreshall-deeplink.patch"
-
-echo "==> Applying SideStore zh-Hans SwiftUI localization helper patch"
-git -C "$TARGET_DIR" apply --check "$SCRIPT_DIR/sidestore-044bd72a-zh-hans-swiftui.patch"
-git -C "$TARGET_DIR" apply "$SCRIPT_DIR/sidestore-044bd72a-zh-hans-swiftui.patch"
+apply_patch "$TARGET_DIR" sidestore-044bd72a-refreshall-deeplink.patch
+apply_patch "$TARGET_DIR" sidestore-044bd72a-zh-hans-swiftui.patch
+apply_patch "$TARGET_DIR" sidestore-50028f00-console-log-shared.patch
+apply_patch "$TARGET_DIR" sidestore-ee0cdc00-anisette-offline-catalog.patch
+apply_patch "$TARGET_DIR" sidestore-3953f6b5-minimuxer-startup-timeout.patch
+apply_patch "$TARGET_DIR" sidestore-4ef5e75d-self-app-resigned-id.patch
+apply_patch "$TARGET_DIR" sidestore-9a802621-foreground-reconnect.patch
+apply_patch "$TARGET_DIR" sidestore-6c257acf-getmoreram-adapted.patch
 
 echo "==> Verifying applied diffs"
 git -C "$TARGET_DIR/Dependencies/SideSign" diff --stat
+git -C "$TARGET_DIR/Dependencies/minimuxer" diff --stat
 git -C "$TARGET_DIR" diff --stat
 
 echo "==> SideStore patched successfully at $TARGET_DIR"

@@ -1,0 +1,237 @@
+diff --git a/AltStore/AppDelegate.swift b/AltStore/AppDelegate.swift
+index 97e671b6..91e288a1 100644
+--- a/AltStore/AppDelegate.swift
++++ b/AltStore/AppDelegate.swift
+@@ -235,6 +235,10 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
+     func applicationWillEnterForeground(_ application: UIApplication)
+     {
+         BackgroundServiceManager.ensureBackgroundServicesStarted()
++        AppManager.shared.cleanupCancelledOrFinishedProgress()
++        Task.detached(priority: .userInitiated) {
++            await AppBootManager.shared.reconnectOnForegroundIfNeeded()
++        }
+         Task.detached {
+             await AppManager.shared.reconcileInstalledApps()
+         }
+diff --git a/AltStore/Managing Apps/AppManager.swift b/AltStore/Managing Apps/AppManager.swift
+index 9397828f..6d296fb7 100644
+--- a/AltStore/Managing Apps/AppManager.swift	
++++ b/AltStore/Managing Apps/AppManager.swift	
+@@ -771,14 +771,28 @@ extension AppManager: PipelineProgress, PipelineExecutionContext, PipelineErrorL
+         }
+     }
+     
++    func cleanupCancelledOrFinishedProgress()
++    {
++        self.progressLock.withLock {
++            self.installationProgress = self.installationProgress.filter { _, progress in
++                !progress.isCancelled && !progress.isFinished
++            }
++            self.refreshProgress = self.refreshProgress.filter { _, progress in
++                !progress.isCancelled && !progress.isFinished
++            }
++        }
++    }
++
+     func isActivelyManagingApp(withBundleID bundleID: String) -> Bool
+     {
++        self.cleanupCancelledOrFinishedProgress()
+         let isActivelyManaging = self.installationProgress.keys.contains(bundleID) || self.refreshProgress.keys.contains(bundleID)
+         return isActivelyManaging
+     }
+     
+     var isActivelyManagingAnyApp: Bool
+     {
++        self.cleanupCancelledOrFinishedProgress()
+         return self.progressLock.withLock {
+             !self.installationProgress.isEmpty || !self.refreshProgress.isEmpty
+         }
+diff --git a/AltStore/SceneDelegate.swift b/AltStore/SceneDelegate.swift
+index 6a3f8385..7332bc12 100644
+--- a/AltStore/SceneDelegate.swift
++++ b/AltStore/SceneDelegate.swift
+@@ -40,7 +40,12 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate
+         // As a result, DatabaseManager might not be started yet, so just return if it isn't
+         // (since all these methods are called separately during app startup).
+         guard DatabaseManager.shared.isStarted else { return }
+-        
++
++        AppManager.shared.cleanupCancelledOrFinishedProgress()
++        Task.detached(priority: .userInitiated) {
++            await AppBootManager.shared.reconnectOnForegroundIfNeeded()
++        }
++
+         Task {
+             await AppManager.shared.reconcileInstalledApps()
+             await WidgetDataManager.publishCurrentInstalledAppsIfNeeded(in: DatabaseManager.shared.viewContext)
+diff --git a/SideStore/AppBootManager.swift b/SideStore/AppBootManager.swift
+index 49a525a4..ac6c09a3 100644
+--- a/SideStore/AppBootManager.swift
++++ b/SideStore/AppBootManager.swift
+@@ -16,6 +16,8 @@ import Minimuxer
+ /// readiness probe can share it.)
+ final class FirstResultRace<T>: @unchecked Sendable {
+     private let lock = NSLock()
++    private var lastForegroundReconnectTime: Date = .distantPast
++    private var isReconnectingOnForeground = false
+     private var continuation: CheckedContinuation<T, Never>?
+ 
+     init(_ continuation: CheckedContinuation<T, Never>) {
+@@ -85,7 +87,7 @@ public final class AppBootManager: @unchecked Sendable {
+     /// tasks are used on purpose: a task group would still wait for the
+     /// probe on scope exit even after cancelling it, while here the loser
+     /// is simply abandoned and finishes (or not) in the background.
+-    public nonisolated func minimuxerReadyWithTimeout(timeoutSeconds: Double = 10) async -> Result<Bool, MinimuxerError> {
++    public nonisolated func minimuxerReadyWithTimeout(timeoutSeconds: Double = 3.5) async -> Result<Bool, MinimuxerError> {
+         await withCheckedContinuation { (continuation: CheckedContinuation<Result<Bool, MinimuxerError>, Never>) in
+             let race = FirstResultRace(continuation)
+             Task.detached {
+@@ -98,6 +100,66 @@ public final class AppBootManager: @unchecked Sendable {
+         }
+     }
+ 
++    /// Proactively checks minimuxer readiness on foreground transition and
++    /// self-heals the connection if it was severed while suspended in the
++    /// background. (Ported from xw-yin/SideStore 9a802621, adapted to the
++    /// community base: readiness is `isMinimuxerReady()` bounded by
++    /// `minimuxerReadyWithTimeout`, recovery is stop + start with the saved
++    /// pairing file instead of the fork's minimuxerRestart().)
++    public nonisolated func reconnectOnForegroundIfNeeded(force: Bool = false) async {
++        #if targetEnvironment(simulator)
++        return
++        #else
++        let now = Date()
++        let shouldRun = lock.withLock { () -> Bool in
++            if isReconnectingOnForeground { return false }
++            if !force && now.timeIntervalSince(lastForegroundReconnectTime) < 5.0 {
++                return false
++            }
++            isReconnectingOnForeground = true
++            lastForegroundReconnectTime = now
++            return true
++        }
++        guard shouldRun else { return }
++        defer {
++            lock.withLock { isReconnectingOnForeground = false }
++        }
++
++        debugLog("[AppBootManager] Checking minimuxer connection on foreground...")
++        if case .success(true) = await minimuxerReadyWithTimeout(timeoutSeconds: 3.0) {
++            debugLog("[AppBootManager] Minimuxer is healthy on foreground, no reconnect needed.")
++            return
++        }
++
++        debugLog("[AppBootManager] Minimuxer not ready on foreground. Triggering recovery...")
++        _ = await recoverConnection()
++        #endif
++    }
++
++    /// Recovers a broken minimuxer connection by restarting it with the
++    /// saved pairing file.
++    @discardableResult
++    public nonisolated func recoverConnection() async -> Bool {
++        #if targetEnvironment(simulator)
++        return true
++        #else
++        guard let pairingFile = PairingFileManager.shared.fetchPairingFile() else {
++            debugLog("[AppBootManager] recoverConnection: no saved pairing file, cannot restart minimuxer.")
++            return false
++        }
++        do {
++            debugLog("[AppBootManager] recoverConnection: restarting minimuxer...")
++            try? await minimuxerStop()
++            try await startMinimuxer(pairingFile: pairingFile)
++            debugLog("[AppBootManager] recoverConnection: minimuxer restarted successfully.")
++            return true
++        } catch {
++            debugLog("[AppBootManager] recoverConnection: restart failed (\(error)).")
++            return false
++        }
++        #endif
++    }
++
+     private nonisolated func startMinimuxerUnbounded(pairingFile: String) async throws {
+         debugLog("[AppBootManager] startMinimuxer() entered")
+         defer { debugLog("[AppBootManager] startMinimuxer() exited") }
+diff --git a/SideStore/Core/Operations/PipelineOperations/UninstallAppOperation.swift b/SideStore/Core/Operations/PipelineOperations/UninstallAppOperation.swift
+index fd234776..b7a7eee6 100644
+--- a/SideStore/Core/Operations/PipelineOperations/UninstallAppOperation.swift
++++ b/SideStore/Core/Operations/PipelineOperations/UninstallAppOperation.swift
+@@ -43,7 +43,17 @@ final class UninstallAppOperation: BasePipelineOperation<InstallAppOperationCont
+             await CellularRefreshManager.shared.turnOnDataIfNeeded()
+         } catch {
+             await CellularRefreshManager.shared.turnOnDataIfNeeded()
+-            throw error
++            // Already gone from the device: proceed with local cleanup
++            // instead of failing the uninstall (xw-yin/SideStore 9a802621;
++            // the isInstalledOnSystem half was dropped upstream of the fork
++            // in 16405ba7 and is not ported).
++            let errorString = "\(error)"
++            if errorString.localizedCaseInsensitiveContains("NotFound") ||
++               errorString.localizedCaseInsensitiveContains("LookupFailed") {
++                debugLog("[UninstallAppOperation] App '\(resignedBundleIdentifier)' is already removed from device, proceeding with cleanup.")
++            } else {
++                throw error
++            }
+         }
+         
+         self.setProgress(100)
+diff --git a/SideStore/Core/Operations/PipelineRunner.swift b/SideStore/Core/Operations/PipelineRunner.swift
+index a76344ed..9ac8a3e5 100644
+--- a/SideStore/Core/Operations/PipelineRunner.swift
++++ b/SideStore/Core/Operations/PipelineRunner.swift
+@@ -108,7 +108,9 @@ final class PipelineRunner: Sendable
+         
+         let backgroundTaskID = await MainActor.run {
+             var taskID = UIBackgroundTaskIdentifier.invalid
+-            taskID = UIApplication.shared.beginBackgroundTask(withName: "com.altstore.AppManager.perform") {
++            taskID = UIApplication.shared.beginBackgroundTask(withName: "com.altstore.AppManager.perform") { [weak group] in
++                debugLog("[PipelineRunner] Background task expired, cancelling active group.")
++                group?.cancel()
+                 UIApplication.shared.endBackgroundTask(taskID)
+             }
+             return taskID
+@@ -143,16 +145,36 @@ final class PipelineRunner: Sendable
+             }
+         }
+         
+-        /* Minimuxer Readiness Check */
++        /* Minimuxer Readiness Check with Self-Healing Auto-Recovery */
+         do {
+             try await ensureMinimuxerReady()
+-        } catch let opError as OperationError {
+-            group.error = opError
+-            for operation in operations {
+-                let elapsed = CFAbsoluteTimeGetCurrent() - group.operationStartTime
+-                operation.logSummary(status: "FAILED", elapsed: elapsed, error: opError)
++        } catch {
++            // One recovery attempt before failing (xw-yin/SideStore
++            // 9a802621): a connection severed while backgrounded should
++            // heal here instead of failing the user's tap.
++            debugLog("[PipelineRunner] Initial readiness check failed (\(error)). Attempting self-healing reconnect...")
++            if await AppBootManager.shared.recoverConnection() {
++                do {
++                    try await ensureMinimuxerReady()
++                    debugLog("[PipelineRunner] Self-healing reconnect succeeded!")
++                } catch let retryError as OperationError {
++                    group.error = retryError
++                    for operation in operations {
++                        let elapsed = CFAbsoluteTimeGetCurrent() - group.operationStartTime
++                        operation.logSummary(status: "FAILED", elapsed: elapsed, error: retryError)
++                    }
++                    throw retryError
++                }
++            } else if let opError = error as? OperationError {
++                group.error = opError
++                for operation in operations {
++                    let elapsed = CFAbsoluteTimeGetCurrent() - group.operationStartTime
++                    operation.logSummary(status: "FAILED", elapsed: elapsed, error: opError)
++                }
++                throw opError
++            } else {
++                throw error
+             }
+-            throw opError
+         }
+         
+         group.progress.totalUnitCount = Int64(operations.count * 100)

@@ -1,0 +1,600 @@
+diff --git a/Sources/Anisette/AnisetteDataManager.swift b/Sources/Anisette/AnisetteDataManager.swift
+index 8c64485..1ae36e8 100644
+--- a/Sources/Anisette/AnisetteDataManager.swift
++++ b/Sources/Anisette/AnisetteDataManager.swift
+@@ -187,9 +187,12 @@ public enum AnisetteError: LocalizedError, Sendable {
+     case invalidURL
+     case outdatedV1Server(server: URL, reason: String? = nil)
+     case serverListFetchFailed(String)
++    case incorrectlyProvisioned(payload: String)
+ 
+     public var errorDescription: String? {
+         switch self {
++        case .incorrectlyProvisioned(let payload):
++            return "Anisette state is invalid or de-synchronized on server: \(payload)"
+         case .modeNotConfigured:
+             return "No Anisette operating mode is configured. Set activeMode or pass a mode parameter."
+         case .invalidServerSourceURL:
+@@ -433,14 +436,31 @@ public final class AnisetteDataManager: @unchecked Sendable {
+             }
+         }
+ 
+-        let clientInfo = headers?.clientInfo ?? Constants.Anisette.defaultClientInfo
+-        let client = try await getClient(for: resolvedMode, clientInfo: clientInfo)
++        var clientInfo = headers?.clientInfo ?? Constants.Anisette.defaultClientInfo
++        var userAgent = headers?.userAgent ?? Constants.Anisette.defaultUserAgent
++
++        if case .remote(let serverURL) = resolvedMode {
++            if headers?.clientInfo == nil || headers?.clientInfo == Constants.Anisette.defaultClientInfo {
++                if let info = try? await RemoteAnisetteDataProvider(serverURL: serverURL).fetchClientInfo() {
++                    clientInfo = info.clientInfo
++                    userAgent = info.userAgent
++                    debugLog("[AnisetteDataManager] Using dynamically negotiated client_info from \(serverURL.absoluteString): \(clientInfo)")
++                }
++            }
++        }
++
++        let effectiveHeaders = (headers ?? AnisetteRequestHeaders()).with {
++            $0.clientInfo = clientInfo
++            $0.userAgent = userAgent
++        }
++
++        let client = try await getClient(for: resolvedMode, clientInfo: clientInfo, userAgent: userAgent)
+ 
+         do {
+             let (rawHeaders, newBlob) = try await client.getAnisetteData(
+                 identifier: identifier,
+                 storage: .memory(existingBlob: existingAdiBlob),
+-                headers: headers
++                headers: effectiveHeaders
+             )
+ 
+             let anisetteData = try Self.validateAndCreateAnisetteData(from: rawHeaders)
+@@ -455,6 +475,26 @@ public final class AnisetteDataManager: @unchecked Sendable {
+                 )
+             }
+ 
++            return (anisetteData, newBlob)
++        } catch let err as AnisetteError where self.isStateDesynced(err) {
++            debugLog("[AnisetteDataManager] Server indicated state is de-synchronized / not provisioned (-45061). Reprovisioning...")
++            let (rawHeaders, newBlob) = try await client.getAnisetteData(
++                identifier: identifier,
++                storage: .memory(existingBlob: nil),
++                headers: effectiveHeaders
++            )
++            let anisetteData = try Self.validateAndCreateAnisetteData(from: rawHeaders)
++
++            if case .remote(let serverURL) = resolvedMode {
++                remoteCache = RemoteAnisetteCacheEntry(
++                    serverURL: serverURL,
++                    identifier: identifier,
++                    data: anisetteData,
++                    newAdiBlob: newBlob,
++                    timestamp: Date()
++                )
++            }
++
+             return (anisetteData, newBlob)
+         } catch {
+             if case .remote(let serverURL) = resolvedMode, remoteCache?.serverURL == serverURL {
+@@ -470,14 +510,60 @@ public final class AnisetteDataManager: @unchecked Sendable {
+         }
+     }
+ 
+-    private func getClient(for mode: AnisetteMode, clientInfo: String) async throws -> AnisetteClient {
++    private func isStateDesynced(_ error: AnisetteError) -> Bool {
++        switch error {
++        case .incorrectlyProvisioned:
++            return true
++        case .badServerResponse(_, let payload):
++            return payload.contains("-45061")
++        default:
++            return false
++        }
++    }
++
++    public func resync(
++        sim: String,
++        currentData: AnisetteData,
++        existingAdiBlob: Data? = nil
++    ) async throws -> AnisetteData {
++        guard let resolvedMode = self.activeMode else {
++            throw AnisetteError.modeNotConfigured
++        }
++
++        switch resolvedMode {
++        case .remote(let serverURL):
++            let provider = RemoteAnisetteDataProvider(serverURL: serverURL)
++            let resolvedUUID = remoteCache?.identifier ?? UUID(uuidString: currentData.deviceID) ?? UUID()
++            var uuidVal = resolvedUUID.uuid
++            let identifierBytes = withUnsafeBytes(of: &uuidVal) { Array($0) }
++            let adiBlob = existingAdiBlob ?? remoteCache?.newAdiBlob ?? Data()
++
++            let rawResponse = try await provider.getAnisetteHeaders(
++                libDir: "",
++                provisioningDir: provisioningDir.path,
++                identifier: identifierBytes,
++                adiPb: [UInt8](adiBlob),
++                sim: sim,
++                deviceID: currentData.deviceID,
++                localUserID: currentData.localUserID
++            )
++            var resynced = currentData
++            resynced.oneTimePassword = rawResponse.oneTimePassword
++            resynced.machineID = rawResponse.machineID
++            return resynced
++        default:
++            throw AnisetteError.badServerResponse(statusCode: -1, payload: "Anisette resync only supported for remote mode")
++        }
++    }
++
++    private func getClient(for mode: AnisetteMode, clientInfo: String, userAgent: String = Constants.Anisette.defaultUserAgent) async throws -> AnisetteClient {
+         switch mode {
+         case .remote(let server):
+             try FileManager.default.createDirectory(at: provisioningDir, withIntermediateDirectories: true)
+             return try AnisetteClient(
+                 provisioningDir: provisioningDir,
+                 clientInfo: clientInfo,
+-                userAgent: Constants.Anisette.defaultUserAgent,
++                userAgent: userAgent,
+                 lookupURL: Constants.Anisette.URLs.grandSlamLookup,
+                 requiredLibraries: Constants.Anisette.Libraries.requiredNames,
+                 provider: RemoteAnisetteDataProvider(serverURL: server)
+diff --git a/Sources/Anisette/RemoteAnisetteDataProvider.swift b/Sources/Anisette/RemoteAnisetteDataProvider.swift
+index 26c596a..fe2b0cc 100644
+--- a/Sources/Anisette/RemoteAnisetteDataProvider.swift
++++ b/Sources/Anisette/RemoteAnisetteDataProvider.swift
+@@ -50,11 +50,59 @@ public struct RemoteAnisetteDataProvider: AnisetteDataProvider, Sendable {
+         self.serverURL = serverURL
+     }
+ 
++    public struct AnisetteClientInfo: Codable, Sendable {
++        public let clientInfo: String
++        public let userAgent: String
++
++        enum CodingKeys: String, CodingKey {
++            case clientInfo = "client_info"
++            case userAgent = "user_agent"
++        }
++    }
++
++    public func fetchClientInfo() async throws -> AnisetteClientInfo {
++        let baseURL = serverURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
++        guard let url = URL(string: "\(baseURL)/v3/client_info") else {
++            throw AnisetteError.invalidURL
++        }
++        var request = URLRequest(url: url)
++        request.cachePolicy = .reloadIgnoringLocalCacheData
++        request.timeoutInterval = Constants.Anisette.serverValidationTimeout
++
++        let (data, response) = try await URLSession.shared.data(for: request)
++        guard let httpResp = response as? HTTPURLResponse, httpResp.isSuccess else {
++            let status = (response as? HTTPURLResponse)?.statusCode ?? -1
++            throw AnisetteError.badServerResponse(statusCode: status, payload: "Failed to fetch client_info from \(serverURL.absoluteString)")
++        }
++
++        return try JSONDecoder().decode(AnisetteClientInfo.self, from: data)
++    }
++
+     public func getAnisetteHeaders(
+         libDir: String,
+         provisioningDir: String,
+         identifier: [UInt8],
+         adiPb: [UInt8]
++    ) async throws -> AnisetteDataResponse {
++        try await getAnisetteHeaders(
++            libDir: libDir,
++            provisioningDir: provisioningDir,
++            identifier: identifier,
++            adiPb: adiPb,
++            sim: nil,
++            deviceID: nil,
++            localUserID: nil
++        )
++    }
++
++    public func getAnisetteHeaders(
++        libDir: String,
++        provisioningDir: String,
++        identifier: [UInt8],
++        adiPb: [UInt8],
++        sim: String? = nil,
++        deviceID: String? = nil,
++        localUserID: String? = nil
+     ) async throws -> AnisetteDataResponse {
+         let cleanIdentifier = identifier.map { String(format: "%02x", $0) }.joined()
+         let baseURL = serverURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+@@ -68,20 +116,33 @@ public struct RemoteAnisetteDataProvider: AnisetteDataProvider, Sendable {
+                 postReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                 postReq.cachePolicy = .reloadIgnoringLocalCacheData
+ 
+-                let payload: [String: String] = [
++                var payload: [String: String] = [
+                     "identifier": cleanIdentifier,
+                     "adi_pb": Data(adiPb).base64EncodedString()
+                 ]
++                if let sim = sim {
++                    payload["sim"] = sim
++                    if let dev = deviceID { payload["device_id"] = dev }
++                    if let lu = localUserID { payload["md_lu"] = lu }
++                }
+                 postReq.httpBody = try JSONSerialization.data(withJSONObject: payload)
+ 
+                 if let (data, response) = try? await URLSession.shared.data(for: postReq),
+-                   let httpResp = response as? HTTPURLResponse, httpResp.isSuccess,
+-                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: String] {
+-                    if let result = json["result"], result == "GetHeadersError" {
+-                        let msg = json["message"] ?? "GetHeadersError"
+-                        throw AnisetteError.badServerResponse(statusCode: -1, payload: msg)
++                   let httpResp = response as? HTTPURLResponse {
++                    if let json = try? JSONSerialization.jsonObject(with: data) as? [String: String] {
++                        if let result = json["result"], result == "GetHeadersError" {
++                            let msg = json["message"] ?? "GetHeadersError"
++                            if msg.contains("-45061") {
++                                throw AnisetteError.incorrectlyProvisioned(payload: msg)
++                            }
++                            throw AnisetteError.badServerResponse(statusCode: httpResp.statusCode, payload: msg)
++                        }
++                        if httpResp.isSuccess {
++                            return try AnisetteDataResponse(from: json)
++                        }
++                    } else if let str = String(data: data, encoding: .utf8), str.contains("-45061") {
++                        throw AnisetteError.incorrectlyProvisioned(payload: str)
+                     }
+-                    return try AnisetteDataResponse(from: json)
+                 }
+             }
+         }
+@@ -98,6 +159,11 @@ public struct RemoteAnisetteDataProvider: AnisetteDataProvider, Sendable {
+             throw AnisetteError.badServerResponse(statusCode: status, payload: payload)
+         }
+ 
++        let rawPayload = String(data: data, encoding: .utf8) ?? ""
++        if rawPayload.contains("-45061") {
++            throw AnisetteError.incorrectlyProvisioned(payload: rawPayload)
++        }
++
+         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: String] else {
+             throw AnisetteError.invalidAnisetteData
+         }
+diff --git a/Sources/CodeSigning/CodeSignerAPI.swift b/Sources/CodeSigning/CodeSignerAPI.swift
+index c43fd90..31e7690 100644
+--- a/Sources/CodeSigning/CodeSignerAPI.swift
++++ b/Sources/CodeSigning/CodeSignerAPI.swift
+@@ -13,12 +13,20 @@ public protocol CodeSignerAPI: Sendable {
+     var team: Team { get }
+     var keyStore: KeyStore { get }
+ 
+-    func signApp(at appURL: URL, provisioningProfiles profiles: [ProvisioningProfile], progress: Progress?) async throws
++    func signApp(at appURL: URL, provisioningProfiles profiles: [ProvisioningProfile], injectedEntitlements: [String: any Sendable], preserveAppEntitlements: Bool, progress: Progress?) async throws
+ }
+ 
+ public extension CodeSignerAPI {
++    func signApp(at appURL: URL, provisioningProfiles profiles: [ProvisioningProfile], injectedEntitlements: [String: any Sendable], progress: Progress?) async throws {
++        try await signApp(at: appURL, provisioningProfiles: profiles, injectedEntitlements: injectedEntitlements, preserveAppEntitlements: false, progress: progress)
++    }
++
++    func signApp(at appURL: URL, provisioningProfiles profiles: [ProvisioningProfile], progress: Progress?) async throws {
++        try await signApp(at: appURL, provisioningProfiles: profiles, injectedEntitlements: [:], preserveAppEntitlements: false, progress: progress)
++    }
++
+     func signApp(at appURL: URL, provisioningProfiles profiles: [ProvisioningProfile]) async throws {
+-        try await signApp(at: appURL, provisioningProfiles: profiles, progress: nil)
++        try await signApp(at: appURL, provisioningProfiles: profiles, injectedEntitlements: [:], preserveAppEntitlements: false, progress: nil)
+     }
+ }
+ 
+@@ -60,7 +68,7 @@ public struct AppBundleSigner: CodeSignerAPI, Sendable {
+         self.keyStore = keyStore
+     }
+ 
+-    public func signApp(at appURL: URL, provisioningProfiles profiles: [ProvisioningProfile], progress: Progress? = nil) async throws
++    public func signApp(at appURL: URL, provisioningProfiles profiles: [ProvisioningProfile], injectedEntitlements: [String: any Sendable], preserveAppEntitlements: Bool, progress: Progress? = nil) async throws
+     {
+         debugLog("[SideSign] AppBundleSigner.signApp called")
+         verboseLog("[SideSign] URL: \(appURL.path), Profiles: \(profiles.map { "\($0.name) (\($0.bundleIdentifier))" })")
+@@ -83,7 +91,7 @@ public struct AppBundleSigner: CodeSignerAPI, Sendable {
+ 
+         var entitlementsByURL: [URL: String] = [:]
+ 
+-        func prepare(_ app: AppBundle) throws {
++        func prepare(_ app: AppBundle, injectedEntitlements: [String: any Sendable] = [:], preserveAppEntitlements: Bool = false) throws {
+             verboseLog("[SideSign] AppBundleSigner.prepare started for: \(app.bundleIdentifier)")
+ 
+             guard let matchedProfile = profile(for: app) else {
+@@ -92,12 +100,27 @@ public struct AppBundleSigner: CodeSignerAPI, Sendable {
+                 throw SignerError.missingProvisioningProfile(bundleIdentifier: app.bundleIdentifier)
+             }
+ 
+-            var filteredEntitlements = matchedProfile.entitlements
+-            verboseLog("[SideSign] Original profile entitlements: \(filteredEntitlements)")
+-
+             let applicationEntitlements = app.entitlements
+ 
+-            for (key, _) in filteredEntitlements {
++            var filteredEntitlements: [String: any Sendable]
++            if preserveAppEntitlements {
++                // GetMoreRAM-style patch: the binary's own entitlements are the
++                // base, so keys the provisioning profile never carried survive
++                // the re-sign; identity keys are then re-aligned to the profile
++                // so the resulting signature stays consistent.
++                filteredEntitlements = applicationEntitlements
++                for key in ["application-identifier", "com.apple.developer.team-identifier", "get-task-allow"] {
++                    if let profileValue = matchedProfile.entitlements[key] {
++                        filteredEntitlements[key] = profileValue
++                    }
++                }
++                verboseLog("[SideSign] Preserving app entitlements for: \(app.bundleIdentifier)")
++            } else {
++                filteredEntitlements = matchedProfile.entitlements
++            }
++            verboseLog("[SideSign] Original profile entitlements: \(matchedProfile.entitlements)")
++
++            for (key, _) in filteredEntitlements where !preserveAppEntitlements {
+                 if let applicationValue = applicationEntitlements[key] {
+                     if key == "keychain-access-groups" {
+                         guard let groups = applicationValue as? [String] else {
+@@ -122,6 +145,15 @@ public struct AppBundleSigner: CodeSignerAPI, Sendable {
+                 }
+             }
+ 
++            // Caller-injected entitlements are unioned in after the profile∩binary
++            // filtering: they are written into the binary's signature even when the
++            // provisioning profile does not carry them. Only safe for bundles that
++            // are not validated against their profile at install time (e.g.
++            // LiveContainer guests); callers are responsible for scoping this.
++            for (key, value) in injectedEntitlements {
++                filteredEntitlements[key] = value
++            }
++
+             verboseLog("[SideSign] Filtered entitlements for signing: \(filteredEntitlements)")
+ 
+             let plist = try PropertyListSerialization.data(
+@@ -144,7 +176,7 @@ public struct AppBundleSigner: CodeSignerAPI, Sendable {
+         }
+ 
+         do {
+-            try prepare(appBundle)
++            try prepare(appBundle, injectedEntitlements: injectedEntitlements, preserveAppEntitlements: preserveAppEntitlements)
+ 
+             for ext in appBundle.appExtensions {
+                 verboseLog("[SideSign] Found app extension: \(ext.bundleIdentifier) at \(ext.fileURL.path)")
+diff --git a/Sources/Constants.swift b/Sources/Constants.swift
+index 53d3070..95a7753 100644
+--- a/Sources/Constants.swift
++++ b/Sources/Constants.swift
+@@ -15,7 +15,7 @@ public enum Constants {
+         public static let service        = "iCloud"
+         public static let headerVersion  = "1.0.1"
+         public static let authApp        = "com.apple.gs.xcode.auth"
+-        public static let userAgent      = "AuthKit/1 (Macintosh; OS X 26.6) (com.apple.dt.Xcode/26.0)"
++        public static let userAgent      = "akd/1.0 CFNetwork/808.1.4"
+     }
+ 
+     // https://idmsa.apple.com/appleauth/auth/devices
+@@ -126,8 +126,19 @@ public enum Constants {
+     }
+ 
+     public enum Anisette {
+-        public static let defaultClientInfo     = AnisetteConstants.defaultClientInfo
+-        public static let defaultUserAgent      = AnisetteConstants.defaultUserAgent
++        public static let windowsClientInfo         = "<PC> <Windows;6.2(0,0);9200> <com.apple.AuthKit/1 (com.apple.iTunes/12.12.4.1)>"
++        public static let windowsUserAgent          = "akd/1.0 CFNetwork/808.1.4"
++        public static let macClientInfo             = "<Mac15,7> <macOS;27.0;26A5378j> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
++        public static let macUserAgent              = "akd/1.0 CFNetwork/808.1.4"
++
++        // Windows client info is widely supported and bypasses both -80045 and 503
++        public static let defaultClientInfo         = windowsClientInfo
++        public static let defaultUserAgent          = windowsUserAgent
++
++        // Backward compatibility aliases
++        public static let fallbackAndroidClientInfo = windowsClientInfo
++        public static let fallbackAndroidUserAgent  = windowsUserAgent
++        public static let lookupMacClientInfo       = macClientInfo
+ 
+         public enum URLs {
+             public static let grandSlamLookup   = AnisetteConstants.URLs.grandSlamLookup
+@@ -163,6 +174,7 @@ public enum Constants {
+ }
+ 
+ public enum GrandSlamAuthErrorCodes {
++    public static let actionCannotBeCompleted             = -80045
+     public static let incorrectCredentials                = -22406
+     public static let appSpecificPasswordRequired         = -20101
+     public static let appSpecificPasswordRequiredFallback = -20209
+diff --git a/Sources/DeveloperPortal/Authentication.swift b/Sources/DeveloperPortal/Authentication.swift
+index 0b8e0f2..0ce00cd 100644
+--- a/Sources/DeveloperPortal/Authentication.swift
++++ b/Sources/DeveloperPortal/Authentication.swift
+@@ -27,22 +27,23 @@ public extension DeveloperPortal {
+         debugLog("[SideSign] Starting authenticate...")
+         verboseLog("[SideSign] Authenticating Apple ID: \(sanitizedAppleID)")
+ 
+-        let clientDictionary: [String: any Sendable] = [
++        var currentAnisetteData = anisetteData
++        var clientDictionary: [String: any Sendable] = [
+             "bootstrap": true,
+             "icscrec": true,
+             "pbe": false,
+             "prkgen": true,
+             "svct": customHeaders.grandSlam.service,
+-            "loc": anisetteData.locale,
+-            "X-Apple-Locale": anisetteData.locale,
+-            "X-Apple-I-MD": anisetteData.oneTimePassword,
+-            "X-Apple-I-MD-M": anisetteData.machineID,
+-            "X-Mme-Device-Id": anisetteData.deviceID,
+-            "X-Apple-I-MD-LU": anisetteData.localUserID,
+-            "X-Apple-I-MD-RINFO": anisetteData.routingInfo,
+-            "X-Apple-I-SRL-NO": anisetteData.serialNumber,
+-            "X-Apple-I-Client-Time": anisetteData.clientTime,
+-            "X-Apple-I-TimeZone": anisetteData.timeZone
++            "loc": currentAnisetteData.locale,
++            "X-Apple-Locale": currentAnisetteData.locale,
++            "X-Apple-I-MD": currentAnisetteData.oneTimePassword,
++            "X-Apple-I-MD-M": currentAnisetteData.machineID,
++            "X-Mme-Device-Id": currentAnisetteData.deviceID,
++            "X-Apple-I-MD-LU": currentAnisetteData.localUserID,
++            "X-Apple-I-MD-RINFO": currentAnisetteData.routingInfo,
++            "X-Apple-I-SRL-NO": currentAnisetteData.serialNumber,
++            "X-Apple-I-Client-Time": currentAnisetteData.clientTime,
++            "X-Apple-I-TimeZone": currentAnisetteData.timeZone
+         ]
+ 
+         guard let srpClient = SRPClient(),
+@@ -55,7 +56,7 @@ public extension DeveloperPortal {
+         verboseLog("[SideSign] SRPClient started. Generated public key A: \(publicKey.hexEncodedString())")
+ 
+         // 1. Send authentication 'init' request
+-        let initParameters: [String: any Sendable] = [
++        var initParameters: [String: any Sendable] = [
+             "A2k": publicKey,
+             "cpd": clientDictionary,
+             "ps": ["s2k", "s2k_fo"],
+@@ -64,7 +65,45 @@ public extension DeveloperPortal {
+         ]
+ 
+         debugLog("[SideSign] Sending authentication 'init' request...")
+-        let initResponse = try await sendAuthenticationRequest(parameters: initParameters, anisetteData: anisetteData)
++        var initResponse = try await sendAuthenticationRequest(parameters: initParameters, anisetteData: currentAnisetteData)
++
++        // Check for Anisette Resync (hsc == 434)
++        if let status = initResponse["Status"] as? [String: any Sendable],
++           (status["hsc"] as? Int) == 434 {
++            debugLog("[SideSign] Anisette resync required (hsc 434); syncing then retrying init...")
++            let sim: String? = {
++                if let data = status["X-Apple-I-MD-DATA"] as? Data {
++                    return data.base64EncodedString()
++                } else if let str = status["X-Apple-I-MD-DATA"] as? String {
++                    return str
++                }
++                return nil
++            }()
++
++            if let sim {
++                let freshAnisette = try await AnisetteDataManager.shared.resync(sim: sim, currentData: currentAnisetteData)
++                currentAnisetteData = freshAnisette
++
++                clientDictionary["X-Apple-I-MD"] = freshAnisette.oneTimePassword
++                clientDictionary["X-Apple-I-MD-M"] = freshAnisette.machineID
++                if !freshAnisette.routingInfo.isEmpty {
++                    clientDictionary["X-Apple-I-MD-RINFO"] = freshAnisette.routingInfo
++                }
++
++                initParameters["cpd"] = clientDictionary
++
++                initResponse = try await sendAuthenticationRequest(parameters: initParameters, anisetteData: currentAnisetteData)
++            } else {
++                debugLog("[SideSign] Received hsc 434 but missing X-Apple-I-MD-DATA payload")
++            }
++        }
++
++        if let status = initResponse["Status"] as? [String: any Sendable],
++           let ec = status["ec"] as? Int, ec != 0 {
++            let errorDesc = status["em"] as? String
++            debugLog("[SideSign] Auth init failed after resync check with error \(ec): \(errorDesc ?? "nil")")
++            throw ServerError.underlyingError(code: ec, message: errorDesc ?? "Authentication init failed")
++        }
+ 
+         guard let c = initResponse["c"] as? String,
+               let salt = initResponse["s"] as? Data,
+@@ -127,7 +166,7 @@ public extension DeveloperPortal {
+             "u": sanitizedAppleID
+         ]
+ 
+-        let completeResponseDictionary = try await sendAuthenticationRequest(parameters: completeParameters, anisetteData: anisetteData)
++        let completeResponseDictionary = try await sendAuthenticationRequest(parameters: completeParameters, anisetteData: currentAnisetteData)
+         debugLog("[SideSign] SRP complete step finished.")
+ 
+         guard let encryptedData = completeResponseDictionary["spd"] as? Data else {
+@@ -200,7 +239,7 @@ public extension DeveloperPortal {
+         let twoFactorAuthContext = TwoFactorAuthContext(
+             dsid: dsid,
+             idmsToken: idmsToken,
+-            anisetteData: anisetteData,
++            anisetteData: currentAnisetteData,
+             xcodeVersion: xcodeVersion
+         )
+ 
+@@ -223,7 +262,7 @@ public extension DeveloperPortal {
+                     try await authenticate(
+                         appleID: unsanitizedAppleID,
+                         password: password,
+-                        anisetteData: anisetteData,
++                        anisetteData: currentAnisetteData,
+                         xcodeVersion: xcodeVersion,
+                         machinePassword: machinePassword,
+                         accountRepairHandler: accountRepairHandler,
+@@ -287,11 +326,11 @@ public extension DeveloperPortal {
+             "u": dsid
+         ]
+ 
+-        let fetchedToken = try await fetchAuthToken(app: app, parameters: appTokensParameters, sessionKey: sessionKey, anisetteData: anisetteData)
++        let fetchedToken = try await fetchAuthToken(app: app, parameters: appTokensParameters, sessionKey: sessionKey, anisetteData: currentAnisetteData)
+         let session = Session(
+             dsid: dsid,
+             authToken: fetchedToken.token,
+-            anisetteData: anisetteData,
++            anisetteData: currentAnisetteData,
+             xcodeVersion: xcodeVersion,
+             machinePassword: machinePassword,
+             creationDate: fetchedToken.creationDate,
+@@ -317,11 +356,12 @@ public extension DeveloperPortal {
+         request.httpMethod = "POST"
+         request.httpBody = plistData
+ 
++        let userAgent = anisetteData.userAgent.isEmpty ? h.grandSlam.userAgent : anisetteData.userAgent
+         let headers: [String: String] = [
+             "Content-Type": "text/x-xml-plist",
+             "X-MMe-Client-Info": anisetteData.clientInfo,
+             "Accept": "*/*",
+-            "User-Agent": h.grandSlam.userAgent,
++            "User-Agent": userAgent,
+             "Connection": "close"
+         ]
+         headers.forEach { request.setValue($1, forHTTPHeaderField: $0) }
+@@ -346,6 +386,12 @@ public extension DeveloperPortal {
+             throw ServerError.badServerResponse(reason: "Auth endpoint returned empty response (0 bytes)", jsonPayload: "0 bytes")
+         }
+ 
++        if statusCode == 503 || (500...599).contains(statusCode) {
++            let rawStr = String(data: data, encoding: .utf8) ?? ""
++            debugLog("[SideSign] Auth endpoint returned HTTP \(statusCode): \(rawStr)")
++            throw ServerError.badServerResponse(reason: "Apple authentication service is temporarily unavailable (HTTP \(statusCode)). Please try again in a few moments.", jsonPayload: rawStr)
++        }
++
+         guard let responseDictionary = parsePlistOrJSON(data) else {
+             let rawStr = String(data: data, encoding: .utf8) ?? data.hexEncodedString()
+             debugLog("[SideSign] Auth endpoint returned invalid response format: \(rawStr)")
+@@ -360,9 +406,10 @@ public extension DeveloperPortal {
+         }
+ 
+         let errorCode = status["ec"] as? Int ?? 0
+-        if errorCode != 0 {
++        let hsc = status["hsc"] as? Int ?? 0
++        if errorCode != 0 && hsc != 434 {
+             let errorDesc = status["em"] as? String
+-            debugLog("[SideSign] Auth endpoint returned error code \(errorCode): \(errorDesc ?? "No error message")")
++            debugLog("[SideSign] Auth endpoint returned error code \(errorCode) (hsc: \(hsc)): \(errorDesc ?? "No error message")")
+             switch errorCode {
+             case GrandSlamAuthErrorCodes.incorrectCredentials:
+                 throw DeveloperPortalError.incorrectCredentials(cause: errorDesc)
+diff --git a/Sources/Models/Feature.swift b/Sources/Models/Feature.swift
+index 554fc75..015365a 100644
+--- a/Sources/Models/Feature.swift
++++ b/Sources/Models/Feature.swift
+@@ -77,7 +77,14 @@ public extension Feature {
+ 
+     static let freeFeatures: Set<Feature> = [
+         .appGroups,
+-        .interAppAudio
++        .interAppAudio,
++        // SideStore requests these memory features for every app by default.
++        // Whether a free team may actually register them is decided by the
++        // developer portal; callers should drop them and retry if the portal
++        // rejects the App ID update (needs proper testing).
++        .increasedMemoryLimit,
++        .extendedVirtualAddressing,
++        .increasedDebuggingMemoryLimit
+     ]
+ 
+     static let paidFeatures: Set<Feature> = [

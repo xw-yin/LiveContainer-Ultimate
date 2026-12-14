@@ -1,0 +1,34 @@
+diff --git a/AltStore/Settings/AnisetteServerList.swift b/AltStore/Settings/AnisetteServerList.swift
+index b9148a81..01a3d4a4 100644
+--- a/AltStore/Settings/AnisetteServerList.swift
++++ b/AltStore/Settings/AnisetteServerList.swift
+@@ -568,7 +568,9 @@ struct AnisetteServersView: View {
+                 .listStyle(.grouped)
+                 #endif
+                 .refreshable {
+-                    await viewModel.fetchServers(forceRemote: true)
++                    // Not forced: in Offline File Mode this just reloads the
++                    // imported catalog instead of overwriting it remotely.
++                    await viewModel.fetchServers()
+                 }
+         .navigationTitle("Anisette Servers")
+         .toolbar {
+diff --git a/SideStore/Core/Anisette/AnisetteServersManager.swift b/SideStore/Core/Anisette/AnisetteServersManager.swift
+index 5b51259c..812acdc1 100644
+--- a/SideStore/Core/Anisette/AnisetteServersManager.swift
++++ b/SideStore/Core/Anisette/AnisetteServersManager.swift
+@@ -333,8 +333,12 @@ public actor AnisetteServersManager {
+ 
+     @discardableResult
+     public func syncWithRemote(sourceURLString: String? = nil, forceRemote: Bool = false) async throws -> [AnisetteServerItem] {
+-        if isOfflineMode && !forceRemote {
+-            debugLog("[AnisetteServersManager] Background remote sync skipped because user is in Offline File Mode.")
++        // Offline File Mode means the user imported a catalog on purpose:
++        // it stays authoritative until explicitly cleared, so no sync —
++        // not even a forced one (e.g. pull-to-refresh) — may replace it
++        // with the remote catalog and drop imported servers.
++        if isOfflineMode {
++            debugLog("[AnisetteServersManager] Remote sync skipped because user is in Offline File Mode.")
+             return loadLocalServers()
+         }
+ 

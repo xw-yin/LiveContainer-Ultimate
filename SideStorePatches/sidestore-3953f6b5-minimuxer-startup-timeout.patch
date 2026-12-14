@@ -1,0 +1,104 @@
+diff --git a/SideStore/AppBootManager.swift b/SideStore/AppBootManager.swift
+index 67991bce..49a525a4 100644
+--- a/SideStore/AppBootManager.swift
++++ b/SideStore/AppBootManager.swift
+@@ -10,7 +10,28 @@ import Foundation
+ import UIKit
+ import Minimuxer
+ 
+-public final class AppBootManager {
++/// Resumes a continuation with whichever of several racing producers
++/// finishes first; later results are dropped.
++/// (Ported from xw-yin/SideStore 3953f6b5; internal so MinimuxerWrapper's
++/// readiness probe can share it.)
++final class FirstResultRace<T>: @unchecked Sendable {
++    private let lock = NSLock()
++    private var continuation: CheckedContinuation<T, Never>?
++
++    init(_ continuation: CheckedContinuation<T, Never>) {
++        self.continuation = continuation
++    }
++
++    func resume(with value: T) {
++        let winner = lock.withLock { () -> CheckedContinuation<T, Never>? in
++            defer { continuation = nil }
++            return continuation
++        }
++        winner?.resume(returning: value)
++    }
++}
++
++public final class AppBootManager: @unchecked Sendable {
+     public static let shared = AppBootManager()
+     
+     private let lock = NSLock()
+@@ -30,7 +51,54 @@ public final class AppBootManager {
+     private init() {}
+     
+ 
++    /// Upper bound for waiting on a minimuxer startup. A startup that stalls
++    /// (e.g. the app was backgrounded mid-start and the connection died under
++    /// it) must not wedge every later caller behind an unbounded wait.
++    /// (Ported from xw-yin/SideStore 3953f6b5, adapted: the community base
++    /// has no cached startup task, so the bound races the startup itself;
++    /// on timeout the underlying start is abandoned, not cancelled, and the
++    /// next call starts fresh.)
++    private static let minimuxerStartupTimeout: TimeInterval = 30
++
+     public nonisolated func startMinimuxer(pairingFile: String) async throws {
++        let result: Result<Void, Error> = await withCheckedContinuation { continuation in
++            let race = FirstResultRace(continuation)
++            Task.detached {
++                do {
++                    try await self.startMinimuxerUnbounded(pairingFile: pairingFile)
++                    race.resume(with: .success(()))
++                } catch {
++                    race.resume(with: .failure(error))
++                }
++            }
++            Task.detached {
++                try? await Task.sleep(nanoseconds: UInt64(Self.minimuxerStartupTimeout * 1_000_000_000))
++                race.resume(with: .failure(OperationError.notReachable(reason: "Timed out after \(Int(Self.minimuxerStartupTimeout))s waiting for minimuxer to start. The previous startup may have stalled while the app was in the background; please try again.")))
++            }
++        }
++        try result.get()
++    }
++
++    /// Status check with a bound: `isReady()` probes the device through the
++    /// same stack a stalled startup can block, so it gets its own timeout and
++    /// reports not-reachable instead of hanging the caller. Unstructured
++    /// tasks are used on purpose: a task group would still wait for the
++    /// probe on scope exit even after cancelling it, while here the loser
++    /// is simply abandoned and finishes (or not) in the background.
++    public nonisolated func minimuxerReadyWithTimeout(timeoutSeconds: Double = 10) async -> Result<Bool, MinimuxerError> {
++        await withCheckedContinuation { (continuation: CheckedContinuation<Result<Bool, MinimuxerError>, Never>) in
++            let race = FirstResultRace(continuation)
++            Task.detached {
++                race.resume(with: await isMinimuxerReady())
++            }
++            Task.detached {
++                try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
++                race.resume(with: .failure(.notReachable("Timed out after \(timeoutSeconds)s checking minimuxer readiness.")))
++            }
++        }
++    }
++
++    private nonisolated func startMinimuxerUnbounded(pairingFile: String) async throws {
+         debugLog("[AppBootManager] startMinimuxer() entered")
+         defer { debugLog("[AppBootManager] startMinimuxer() exited") }
+         
+diff --git a/SideStore/Core/DeviceApi/MinimuxerWrapper.swift b/SideStore/Core/DeviceApi/MinimuxerWrapper.swift
+index 9dfb2c5d..7623a036 100644
+--- a/SideStore/Core/DeviceApi/MinimuxerWrapper.swift
++++ b/SideStore/Core/DeviceApi/MinimuxerWrapper.swift
+@@ -212,7 +212,9 @@ public func ensureMinimuxerReady() async throws {
+     }
+     if !CellularRefreshManager.shared.isEnabled {
+         try await withRemotePairingRetry {
+-            if case .failure(let error) = await isMinimuxerReady() {
++            // Bounded probe (xw-yin/SideStore 3953f6b5): a stalled isReady()
++            // must not hang every operation behind it.
++            if case .failure(let error) = await AppBootManager.shared.minimuxerReadyWithTimeout() {
+                 throw error.asOperationError
+             }
+         }
