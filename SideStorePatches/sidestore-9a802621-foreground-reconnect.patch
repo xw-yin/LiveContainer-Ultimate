@@ -68,15 +68,13 @@ diff --git a/SideStore/AppBootManager.swift b/SideStore/AppBootManager.swift
 index 49a525a4..ac6c09a3 100644
 --- a/SideStore/AppBootManager.swift
 +++ b/SideStore/AppBootManager.swift
-@@ -16,6 +16,8 @@ import Minimuxer
- /// readiness probe can share it.)
- final class FirstResultRace<T>: @unchecked Sendable {
-     private let lock = NSLock()
+@@ -45,4 +45,6 @@ public final class AppBootManager: @unchecked Sendable {
+     private var cachedNeedsSideJITPrompt = false
 +    private var lastForegroundReconnectTime: Date = .distantPast
 +    private var isReconnectingOnForeground = false
-     private var continuation: CheckedContinuation<T, Never>?
- 
-     init(_ continuation: CheckedContinuation<T, Never>) {
+     public var needsSideJITPrompt: Bool {
+         get { lock.withLock { cachedNeedsSideJITPrompt } }
+         set { lock.withLock { cachedNeedsSideJITPrompt = newValue } }
 @@ -85,7 +87,7 @@ public final class AppBootManager: @unchecked Sendable {
      /// tasks are used on purpose: a task group would still wait for the
      /// probe on scope exit even after cancelling it, while here the loser
