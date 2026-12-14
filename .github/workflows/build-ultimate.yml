@@ -151,13 +151,13 @@ jobs:
         uses: actions/cache@v4
         with:
           path: dist/bundled-ddi
-          key: bundled-ddi-doronz88-v1
+          key: bundled-ddi-doronz88-a9ae4c1c-v2
 
       - name: Fetch Official Bundled DDI (iOS 26.4+/27 Cryptex + iOS 17.4-26.3 Personalized)
         if: steps.ddi-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          BASE="https://github.com/doronz88/DeveloperDiskImage/raw/refs/heads/main/PersonalizedImages"
+          BASE="https://github.com/doronz88/DeveloperDiskImage/raw/a9ae4c1c47105d195d860badf04c0e2a835b99d8/PersonalizedImages"
           mkdir -p dist/bundled-ddi/Xcode_iOS_DDI_Cryptex dist/bundled-ddi/Xcode_iOS_DDI_Personalized
           for f in BuildManifest.plist Image.dmg Image.dmg.trustcache Image.dmg.cryptex_info Image.dmg.root_hash; do
             curl -fsSL --retry 3 --retry-delay 2 \
@@ -196,6 +196,29 @@ jobs:
           curl -fsSL -o dist/builtin-modules/LCModHub.dylib \
             "https://github.com/123huaiyy/LCModHub/releases/download/v1.6.3/LCModHub.dylib"
           ls -lh dist/builtin-modules
+
+      - name: Verify pinned third-party binaries (SHA-256)
+        run: |
+          set -euo pipefail
+          ARTIFACTS_DIR="$HOME/Library/Caches/org.swift.swiftpm/artifacts"
+          check() {
+            local expected="$1" file="$2"
+            if [ ! -f "$file" ]; then echo "MISSING: $file" >&2; exit 1; fi
+            echo "$expected  $file" | shasum -a 256 -c -
+          }
+          check 6d23f6a2fc4d8442f87caa1161aebe6ecaafd0e8c41ce205da007efb04fc82c7 dylibify
+          check c73a89db23e09288816c83e26d68364d48ce32660e55648c72bf30f861e27694 dist/StikDebug-3.3.0.ipa
+          check 07e21fe35897069279a91589bbaeddcfced1fd1905810563ede8e3ee15a21b0f dist/builtin-modules/LCAnimeTheme.dylib
+          check 7e5d5c815e2d32e6d642f848c2e3428514a05fd006dd8e9f800909bf7a94a978 dist/builtin-modules/KanameRana_Default.lctheme
+          check 958568e6a668d2dd27cdbdd572c06339b13903185ad3fd65397c6bcd74ba8687 dist/builtin-modules/LCModHub.dylib
+          # SPM binary artifacts are only present when SideStore was rebuilt
+          # (not restored from the patched-IPA cache); verify when present.
+          for pair in \
+            "37846a8bd302cb2443eff47f1045ab844d0cd40bf82cc6159cfad9aa5c3eff9e $ARTIFACTS_DIR/https___github_com_krzyzanowskim_OpenSSL_releases_download_3_6_2000_OpenSSL_xcframework_zip" \
+            "4f61907db6aafc56fb3e336b524d742342312f498bb40739f1da55fb4a24614a $ARTIFACTS_DIR/https___github_com_mahee96_unicorn_releases_download_2_1_4_multiarch_Unicorn_xcframework_zip"; do
+            set -- $pair
+            if [ -f "$2" ]; then check "$1" "$2"; else echo "skip (not fetched this run): $2"; fi
+          done
 
       - name: Archive Ultimate Edition (Built-in StikJIT 2.0.1 + StikDebug 3.3.0)
         run: |

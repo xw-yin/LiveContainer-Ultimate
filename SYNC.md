@@ -1,0 +1,34 @@
+# 上游追踪与同步方式
+
+本仓是 123huaiyy/LiveContainer-Ultimate 的 fork，叠加 xw-yin 的优化
+（LC 侧直接改 `LiveContainer/` 子树，SideStore 侧以补丁形式放在
+`SideStorePatches/`）。原项目 xw-yin/LiveContainer、xw-yin/SideStore、
+xw-yin/minimuxer、xw-yin/SideSign 只读，不在本仓的同步链上被修改。
+
+## 各上游的 pin
+
+| 组件 | 上游 | 当前 pin | 更新方式 |
+|---|---|---|---|
+| LiveContainer | khanhduytran0/LiveContainer main | 3.8.15 `5e25b290`（子树基线） | 手动把上游新提交合进 `LiveContainer/` 子树，冲突集中在 SideStoreHooks.m、LCUtils.m、LCAppListView、LCSettingsView、pbxproj、Localizable.xcstrings |
+| SideStore | LiveContainer/SideStore（社区） | `6c257acf15ef` | 改 `SideStorePatches/apply_sidestore_patches.sh` 的 SIDESTORE_COMMIT，逐个补丁 `git apply --check` 重放；缓存 key 含 SideStorePatches 哈希自动失效 |
+| SideSign | 社区子模块 pin | `752d1ef6` + 全量补丁到 xw-yin `030e7de` 等价树 | 子模块 pin 变化时重新导出 diff |
+| minimuxer | 社区子模块 pin | `f7799c48` + dualstack 补丁 + xw-yin 24 笔全量补丁（到 `d8965473` 等价） | 同上；24 笔补丁最大，pin bump 时整体重放 |
+| StikDebug | StikDebug/StikDebug release | 3.3.0 IPA，SHA-256 pin 在 workflow | 换版本时更新 URL、缓存 key 与哈希 |
+| StikJIT | 内置 StikJITHeadless | 2.0.1 | 跟随 Ultimate 上游 |
+| ThemeMod | 123huaiyy/LCAnimeTheme、LCModHub release | v1.4.3 / v1.6.3，SHA-256 pin | 同 StikDebug |
+| DDI | doronz88/DeveloperDiskImage | commit `a9ae4c1c` pin（workflow BASE） | 改 commit + 缓存 key |
+| dylibify / OpenSSL / Unicorn | 各 release | 版本 pin + SHA-256（workflow 校验 step） | 同上 |
+
+## Ultimate 上游更新
+
+123huaiyy/LiveContainer-Ultimate 的后续更新只选择性 cherry-pick，
+不整仓合并（本仓已有 xw-yin 优化层）。cherry-pick 前先看它改了
+SideStorePatches、workflow 还是 LiveContainer 子树，与本地改动
+重叠处人工合并，防静默丢功能（尤其 SideStoreHooks.m / LCUtils.m）。
+
+## 构建
+
+push main（忽略 docs/md/loopback-overrides）或手动 workflow_dispatch，
+runner `xcode-27` + Xcode 27.2。排队可能较久（实测 5–15 分钟），
+不要因排队取消重跑。第三方二进制在 Archive 前有 SHA-256 校验 step，
+缓存命中也无条件执行。
