@@ -20,7 +20,7 @@ set -euo pipefail
 #      a SideStoreRefreshService with only the automatic-refresh entry —
 #      manual/shortcut refresh stays on Ultimate's performRefreshForReal
 #      intent routing) + keychain login sharing for the LiveProcess
-#      shortcut flow (6dd5d0a2).
+#      shortcut flow (6dd5d0a2 + 55ffb86d compile fix).
 # The former tiered portal fallback patch is dropped: GetMoreRAM's
 # free-team fallback in FetchProvisioningProfilesOperation supersedes it.
 
