@@ -76,6 +76,7 @@ def verify_ipa(path: str, edition: str) -> None:
         marker_found = False
         fallback_found = False
         refreshall_found = False
+        automatic_refresh_found = False
         for n in names:
             if n.startswith("Payload/LiveContainer.app/Frameworks/SideStoreApp.framework/") and not n.endswith("/"):
                 info_entry = z.getinfo(n)
@@ -92,9 +93,12 @@ def verify_ipa(path: str, edition: str) -> None:
                     fallback_found = True
                 if b"LCUltimatePendingRefreshAll" in blob:
                     refreshall_found = True
+                if b"com.SideStore.SideStore.automatic-refresh" in blob:
+                    automatic_refresh_found = True
         assert marker_found, "xw-yin SideSign stack marker string NOT found in embedded SideStore!"
         assert fallback_found, "GetMoreRAM patch string NOT found in embedded SideStore!"
         assert refreshall_found, "SideStore one-tap refreshall deeplink patch string NOT found in embedded SideStore!"
+        assert automatic_refresh_found, "Stage 3 automatic-refresh task identifier NOT found in embedded SideStore!"
 
         # Verify SideStore natively ibtool-compiled Simplified Chinese (zh-Hans) localization + en.lproj fallback
         ss_locs = set(ss_info.get("CFBundleLocalizations", []))

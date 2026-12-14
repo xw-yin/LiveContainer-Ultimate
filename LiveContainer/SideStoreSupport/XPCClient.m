@@ -67,4 +67,25 @@ void installSideStoreHooks(void);
     [self performRefreshForRealWithIdentifier:identifier mangledTypeName:mangledTypeName server:handler.server];
 }
 
+// Host-forwarded BGProcessingTask firing (see AutomaticRefreshBridge).
+// Unlike the manual/shortcut refresh above, which runs SideStore's
+// RefreshAllAppsIntent via performRefreshForReal, automatic refresh is a
+// SideStore-side routine (preflight + due apps + schedule bookkeeping),
+// so it calls the guest's SideStoreRefreshService entry directly.
+- (void)performAutomaticRefresh {
+    if(!handler) {
+        return;
+    }
+    Class refreshService = NSClassFromString(@"SideStoreRefreshService");
+    SEL selector = NSSelectorFromString(@"performAutomaticRefreshWithServer:");
+    if (refreshService == Nil || ![refreshService respondsToSelector:selector]) {
+        [handler.server finish:@"The embedded SideStore refresh service is unavailable."];
+        return;
+    }
+
+    typedef void (*DirectRefreshIMP)(id, SEL, id<RefreshServer>);
+    DirectRefreshIMP refresh = (DirectRefreshIMP)[refreshService methodForSelector:selector];
+    refresh(refreshService, selector, handler.server);
+}
+
 @end

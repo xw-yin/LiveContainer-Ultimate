@@ -14,6 +14,13 @@ set -euo pipefail
 #      (3953f6b5, adapted), self-app resigned ID (4ef5e75d), foreground
 #      reconnect (9a802621, adapted; must follow 3953f6b5), GetMoreRAM
 #      (adapted; needs the SideSign stack from step 1).
+#   5. Stage 3: BGProcessingTask automatic refresh (fec21241 + 14c17ab7
+#      + b0ae6d43 settings UI + 296b8861 schedule/forwarding, adapted to
+#      the community base: pairing preflight via PairingFileManager, and
+#      a SideStoreRefreshService with only the automatic-refresh entry —
+#      manual/shortcut refresh stays on Ultimate's performRefreshForReal
+#      intent routing) + keychain login sharing for the LiveProcess
+#      shortcut flow (6dd5d0a2).
 # The former tiered portal fallback patch is dropped: GetMoreRAM's
 # free-team fallback in FetchProvisioningProfilesOperation supersedes it.
 
@@ -67,6 +74,7 @@ apply_patch "$TARGET_DIR" sidestore-3953f6b5-minimuxer-startup-timeout.patch
 apply_patch "$TARGET_DIR" sidestore-4ef5e75d-self-app-resigned-id.patch
 apply_patch "$TARGET_DIR" sidestore-9a802621-foreground-reconnect.patch
 apply_patch "$TARGET_DIR" sidestore-6c257acf-getmoreram-adapted.patch
+apply_patch "$TARGET_DIR" sidestore-stage3-automatic-refresh-keychain.patch
 
 echo "==> Verifying applied diffs"
 git -C "$TARGET_DIR/Dependencies/SideSign" diff --stat

@@ -1,0 +1,730 @@
+diff --git a/AltStore/AppDelegate.swift b/AltStore/AppDelegate.swift
+index 91e288a..93a4d72 100644
+--- a/AltStore/AppDelegate.swift
++++ b/AltStore/AppDelegate.swift
+@@ -7,6 +7,7 @@
+ //
+ 
+ @preconcurrency import UIKit
++import BackgroundTasks
+ import UserNotifications
+ import AVFoundation
+ import Intents
+@@ -208,10 +209,33 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
+         #endif
+         
+         self.prepareForBackgroundFetch()
++        self.registerAutomaticRefreshTask()
+         
+         return true
+     }
+     
++    /// Registers the BGProcessingTask for automatic refresh. The identifier
++    /// must also be listed in Info.plist under BGTaskSchedulerPermittedIdentifiers.
++    /// When embedded in LiveContainer, iOS wakes the host app instead, which
++    /// forwards the firing over XPC (see AutomaticRefreshManager
++    /// .performForwardedAutomaticRefresh); this registration covers the
++    /// standalone SideStore process.
++    private func registerAutomaticRefreshTask()
++    {
++        BGTaskScheduler.shared.register(forTaskWithIdentifier: AutomaticRefreshManager.taskIdentifier, using: nil) { task in
++            guard let processingTask = task as? BGProcessingTask else {
++                task.setTaskCompleted(success: false)
++                return
++            }
++            AutomaticRefreshManager.handle(task: processingTask)
++        }
++        // Ensure a request is pending on every launch so the cadence
++        // survives restarts. schedule() leaves an already pending request
++        // for the current slot untouched, so launches don't roll the
++        // eligibility window forward.
++        AutomaticRefreshManager.schedule()
++    }
++    
+     func applicationDidEnterBackground(_ application: UIApplication)
+     {
+         BackgroundServiceManager.ensureBackgroundServicesStarted()
+diff --git a/AltStore/Core/Components/Keychain.swift b/AltStore/Core/Components/Keychain.swift
+index bb4133f..d4401ff 100644
+--- a/AltStore/Core/Components/Keychain.swift
++++ b/AltStore/Core/Components/Keychain.swift
+@@ -9,6 +9,7 @@
+ import Foundation
+ private import KeychainAccess
+ import SideSign
++import Security
+ 
+ @propertyWrapper
+ public struct KeychainItem<Value>
+@@ -44,9 +45,19 @@ public class Keychain
+ {
+     public static let shared = Keychain()
+     
+-    fileprivate let keychain = KeychainAccess.Keychain(service: Bundle.Info.appbundleIdentifier)
+-                                            .accessibility(.afterFirstUnlock)
+-                                            .synchronizable(true)
++    fileprivate let keychain: KeychainAccess.Keychain = {
++        var keychain = KeychainAccess.Keychain(service: Bundle.Info.appbundleIdentifier)
++            .accessibility(.afterFirstUnlock)
++            .synchronizable(true)
++        // LiveContainer+SideStore: the "Refresh All Apps" shortcut launches SideStore inside
++        // LiveProcess.appex, whose default keychain access group differs from the main app
++        // process where the user signed in. Point the appex at the host app's keychain group
++        // so both share the same login state instead of reporting "not signed in".
++        if let hostGroup = Keychain.liveContainerHostKeychainGroup {
++            keychain = keychain.accessGroup(hostGroup)
++        }
++        return keychain
++    }()
+     
+     @KeychainItem(key: "appleIDEmailAddress")
+     public var appleIDEmailAddress: String?
+@@ -175,3 +186,42 @@ public class Keychain
+         debugLog("[Keychain] All Keychain items cleared.")
+     }
+ }
++
++// MARK: - LiveContainer Host Keychain Sharing
++
++extension Keychain
++{
++    /// Returns the LiveContainer host app's keychain access group when SideStore is running
++    /// inside LiveProcess.appex (the "Refresh All Apps" shortcut flow), nil otherwise.
++    ///
++    /// The interactive SideStore runs in the main app process and stores the Apple ID login
++    /// under the main app's default keychain group. The shortcut flow runs in the appex
++    /// process, whose default group is different, so without this it cannot see the login
++    /// and refresh fails with "not signed in". Needs proper testing on-device: the appex
++    /// must be signed with "Use Main Profile" so its entitlements grant the host's group.
++    fileprivate static var liveContainerHostKeychainGroup: String?
++    {
++        // 1. Only when hosted by LiveProcess.appex.
++        let appexURL = Bundle.main.bundleURL
++        guard appexURL.path.contains("LiveProcess.appex") else { return nil }
++
++        // 2. Host app bundle ID, read from disk (robust against user re-signed bundle IDs).
++        let hostAppURL = appexURL.deletingLastPathComponent().deletingLastPathComponent()
++        guard let hostBundleID = Bundle(url: hostAppURL)?.bundleIdentifier, !hostBundleID.isEmpty else { return nil }
++
++        // 3. Team ID from our own application-identifier entitlement ("TEAMID.bundle.id").
++        guard let task = SecTaskCreateFromSelf(nil) else { return nil }
++        var error: Unmanaged<CFError>?
++        guard let applicationID = SecTaskCopyValueForEntitlement(task, "application-identifier" as CFString, &error) as? String else { return nil }
++        let teamID = applicationID.split(separator: ".", maxSplits: 1).first.map(String.init) ?? ""
++        guard !teamID.isEmpty else { return nil }
++
++        let group = "\(teamID).\(hostBundleID)"
++
++        // 4. Only use it when our entitlements actually grant this group.
++        guard let allowedGroups = SecTaskCopyValueForEntitlement(task, "keychain-access-groups" as CFString, &error) as? [String],
++              allowedGroups.contains(group) else { return nil }
++
++        return group
++    }
++}
+diff --git a/AltStore/Core/Extensions/UserDefaults+AltStore.swift b/AltStore/Core/Extensions/UserDefaults+AltStore.swift
+index 952ec4c..f5128ab 100644
+--- a/AltStore/Core/Extensions/UserDefaults+AltStore.swift
++++ b/AltStore/Core/Extensions/UserDefaults+AltStore.swift
+@@ -101,6 +101,26 @@ public extension UserDefaults
+         get { self.bool(forKey: #function) }
+         set { self.set(newValue, forKey: #function) }
+     }
++    @objc var isAutomaticRefreshEnabled: Bool {
++        get { self.bool(forKey: #function) }
++        set { self.set(newValue, forKey: #function) }
++    }
++    /// Interval between automatic refreshes, in hours. 0 = default (24h).
++    @objc var automaticRefreshIntervalHours: Double {
++        get {
++            let value = self.double(forKey: #function)
++            return value > 0 ? value : 24
++        }
++        set { self.set(newValue, forKey: #function) }
++    }
++    @objc var lastAutomaticRefreshDate: Date? {
++        get { self.object(forKey: #function) as? Date }
++        set { self.set(newValue, forKey: #function) }
++    }
++    @objc var lastRefreshVerificationManifest: String? {
++        get { self.string(forKey: #function) }
++        set { self.set(newValue, forKey: #function) }
++    }
+     @objc var isBackgroundServiceEnabled: Bool {
+         get { self.bool(forKey: #function) }
+         set { self.set(newValue, forKey: #function) }
+@@ -558,6 +578,7 @@ public extension UserDefaults
+             #keyPath(UserDefaults.keepAnisetteHeadersAfterLogout): true,
+             #keyPath(UserDefaults.keepSideSignHeadersAfterLogout): true,
+             #keyPath(UserDefaults.isBackgroundRefreshEnabled): true,
++            #keyPath(UserDefaults.isAutomaticRefreshEnabled): true,
+             #keyPath(UserDefaults.isBackgroundServiceEnabled): true,
+             #keyPath(UserDefaults.isBetaUpdatesEnabled): false,
+             #keyPath(UserDefaults.permissionCheckingDisabled): true,
+diff --git a/AltStore/Info.plist b/AltStore/Info.plist
+index 868efe8..59ac9d1 100644
+--- a/AltStore/Info.plist
++++ b/AltStore/Info.plist
+@@ -235,6 +235,10 @@
+ 		<string>remote-notification</string>
+ 		<string>processing</string>
+ 	</array>
++	<key>BGTaskSchedulerPermittedIdentifiers</key>
++	<array>
++		<string>com.SideStore.SideStore.automatic-refresh</string>
++	</array>
+ 	<key>NSLocationWhenInUseUsageDescription</key>
+ 	<string>SideStore uses location updates to keep background operations active.</string>
+ 	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
+diff --git a/AltStore/Settings/Settings.storyboard b/AltStore/Settings/Settings.storyboard
+index 452455a..c3a6280 100644
+--- a/AltStore/Settings/Settings.storyboard
++++ b/AltStore/Settings/Settings.storyboard
+@@ -349,6 +349,34 @@
+                                             </userDefinedRuntimeAttribute>
+                                         </userDefinedRuntimeAttributes>
+                                     </tableViewCell>
++<tableViewCell clipsSubviews="YES" contentMode="scaleToFill" preservesSuperviewLayoutMargins="YES" selectionStyle="default" indentationWidth="10" rowHeight="51" id="CI4-Jl-FlI" customClass="InsetGroupTableViewCell" customModule="SideStore" customModuleProvider="target">
++                                        <rect key="frame" x="0.0" y="517.99999809265137" width="402" height="51"/>
++                                        <autoresizingMask key="autoresizingMask"/>
++                                        <tableViewCellContentView key="contentView" opaque="NO" clipsSubviews="YES" multipleTouchEnabled="YES" contentMode="center" preservesSuperviewLayoutMargins="YES" insetsLayoutMarginsFromSafeArea="NO" tableViewCell="CI4-Jl-FlI" id="KgU-74-iA5">
++                                            <rect key="frame" x="0.0" y="0.0" width="402" height="51"/>
++                                            <autoresizingMask key="autoresizingMask"/>
++                                            <subviews>
++                                                <label opaque="NO" userInteractionEnabled="NO" contentMode="left" horizontalHuggingPriority="251" verticalHuggingPriority="251" text="Refresh Schedule" textAlignment="natural" lineBreakMode="tailTruncation" baselineAdjustment="alignBaselines" adjustsFontSizeToFit="NO" translatesAutoresizingMaskIntoConstraints="NO" id="4xD-hU-imI">
++                                                    <rect key="frame" x="29.999999999999986" y="15.333333333333334" width="228.66666666666663" height="20.333333333333329"/>
++                                                    <fontDescription key="fontDescription" type="boldSystem" pointSize="17"/>
++                                                    <color key="textColor" systemColor="labelColor"/>
++                                                    <nil key="highlightedColor"/>
++                                                </label>
++                                            </subviews>
++                                            <constraints>
++                                                <constraint firstItem="4xD-hU-imI" firstAttribute="centerY" secondItem="KgU-74-iA5" secondAttribute="centerY" id="463-0G-XXJ"/>
++                                                <constraint firstItem="4xD-hU-imI" firstAttribute="leading" secondItem="KgU-74-iA5" secondAttribute="leadingMargin" id="Fvz-Lj-wzf"/>
++                                            </constraints>
++                                        </tableViewCellContentView>
++                                        <color key="backgroundColor" systemColor="secondarySystemGroupedBackgroundColor"/>
++                                        <edgeInsets key="layoutMargins" top="8" left="30" bottom="8" right="30"/>
++                                        <userDefinedRuntimeAttributes>
++                                            <userDefinedRuntimeAttribute type="number" keyPath="style">
++                                                <integer key="value" value="2"/>
++                                            </userDefinedRuntimeAttribute>
++                                            <userDefinedRuntimeAttribute type="boolean" keyPath="isSelectable" value="YES"/>
++                                        </userDefinedRuntimeAttributes>
++                                    </tableViewCell>
+                                     <tableViewCell clipsSubviews="YES" contentMode="scaleToFill" preservesSuperviewLayoutMargins="YES" selectionStyle="default" indentationWidth="10" rowHeight="51" id="GYp-O0-pse" customClass="InsetGroupTableViewCell" customModule="SideStore" customModuleProvider="target">
+                                         <rect key="frame" x="0.0" y="517.99999809265137" width="402" height="51"/>
+                                         <autoresizingMask key="autoresizingMask"/>
+diff --git a/AltStore/Settings/SettingsViewController.swift b/AltStore/Settings/SettingsViewController.swift
+index d73db14..1545597 100644
+--- a/AltStore/Settings/SettingsViewController.swift
++++ b/AltStore/Settings/SettingsViewController.swift
+@@ -41,12 +41,13 @@ extension SettingsViewController
+     private enum AppRefreshRow: Int, CaseIterable
+     {
+         case backgroundRefresh
++        case refreshSchedule
+         case noIdleTimeout        
+         case addToSiri
+         case disableAppLimit
+         
+         static var allCases: [AppRefreshRow] {
+-            var c: [AppRefreshRow] = [.backgroundRefresh, .noIdleTimeout, .addToSiri]
++            var c: [AppRefreshRow] = [.backgroundRefresh, .refreshSchedule, .noIdleTimeout, .addToSiri]
+ 
+             // conditional entries go at the last to preserve ordering
+             if UserDefaults.standard.isCowExploitSupported || !ProcessInfo().sparseRestorePatched
+@@ -1146,6 +1147,18 @@ extension SettingsViewController
+             switch row
+             {
+             case .backgroundRefresh: break
++            case .refreshSchedule:
++                let scheduleView = RefreshScheduleView()
++                let vc = UIHostingController(rootView: scheduleView)
++                
++                #if !os(tvOS)
++                let appearance = UINavigationBarAppearance()
++                appearance.configureWithDefaultBackground()
++                vc.navigationItem.scrollEdgeAppearance = appearance
++                vc.navigationItem.standardAppearance = appearance
++                #endif
++                
++                navigationController?.pushViewController(vc, animated: true)
+             case .noIdleTimeout: break
+             case .disableAppLimit: break
+             case .addToSiri:
+diff --git a/SideStore/Core/BackgroundRefresh/AutomaticRefreshManager.swift b/SideStore/Core/BackgroundRefresh/AutomaticRefreshManager.swift
+new file mode 100644
+index 0000000..eefc140
+--- /dev/null
++++ b/SideStore/Core/BackgroundRefresh/AutomaticRefreshManager.swift
+@@ -0,0 +1,192 @@
++//
++//  AutomaticRefreshManager.swift
++//  SideStore
++//
++//  Schedules and runs automatic app refreshes via BGProcessingTask.
++//  Every run is recorded as a RefreshAttempt so the history persists.
++//
++
++import BackgroundTasks
++import UIKit
++import CoreData
++
++enum AutomaticRefreshManager
++{
++    static let taskIdentifier = "com.SideStore.SideStore.automatic-refresh"
++    
++    /// Default interval between automatic refreshes (24h). The system may defer
++    /// the task; the UI must only ever promise the earliest eligible time.
++    static let defaultInterval: TimeInterval = 24 * 60 * 60
++    
++    static var isEnabled: Bool {
++        UserDefaults.standard.isAutomaticRefreshEnabled
++    }
++    
++    static var interval: TimeInterval {
++        let hours = UserDefaults.standard.automaticRefreshIntervalHours
++        guard hours > 0 else { return Self.defaultInterval }
++        return TimeInterval(hours) * 60 * 60
++    }
++    
++    static var lastRunDate: Date? {
++        UserDefaults.standard.lastAutomaticRefreshDate
++    }
++    
++    /// Earliest date the next run may start. Never presented as a promise:
++    /// BGTaskScheduler decides the actual execution time.
++    static var earliestEligibleDate: Date? {
++        guard isEnabled else { return nil }
++        let base = lastRunDate ?? Date()
++        return base.addingTimeInterval(interval)
++    }
++    
++    static func schedule()
++    {
++        guard isEnabled else {
++            BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: taskIdentifier)
++            return
++        }
++
++        // Anchor the earliest begin date to the last actual run, not to
++        // "now". schedule() runs on every app launch, and a now-anchored
++        // date pushes the eligibility window forward on each launch, so an
++        // app opened at least once per interval would never let the task
++        // become eligible.
++        let anchor = (lastRunDate ?? Date()).addingTimeInterval(interval)
++        // If the anchor is already in the past (the system deferred the
++        // previous run beyond the interval), make the task eligible soon
++        // instead of submitting a past date.
++        let earliest = max(anchor, Date().addingTimeInterval(15 * 60))
++
++        BGTaskScheduler.shared.getPendingTaskRequests { requests in
++            // Submitting replaces any pending request for this identifier,
++            // so a launch-time re-schedule must leave an already pending
++            // request for the same slot untouched — replacing it is exactly
++            // what used to roll the window forward. Submit only when
++            // nothing is pending, or when the pending request targets a
++            // different slot (the interval setting changed, or a run just
++            // consumed the previous request and the anchor moved with the
++            // updated last-run date).
++            if let pending = requests.first(where: { $0.identifier == taskIdentifier }),
++               let pendingDate = pending.earliestBeginDate,
++               abs(pendingDate.timeIntervalSince(earliest)) < 60 {
++                debugLog("[AutomaticRefresh] Already scheduled, earliest eligible: \(pendingDate)")
++                return
++            }
++
++            let request = BGProcessingTaskRequest(identifier: taskIdentifier)
++            request.earliestBeginDate = earliest
++            request.requiresNetworkConnectivity = true
++
++            do {
++                try BGTaskScheduler.shared.submit(request)
++                debugLog("[AutomaticRefresh] Scheduled next run, earliest eligible: \(earliest)")
++            } catch {
++                debugLog("[AutomaticRefresh] Failed to schedule: \(error.localizedDescription)")
++            }
++        }
++    }
++    
++    /// Runs one automatic refresh cycle on behalf of a host process that
++    /// received the BGProcessingTask firing for this app and forwarded it
++    /// over XPC (e.g. LiveContainer, where iOS wakes the host app rather
++    /// than this process). Mirrors handle(task:) minus the task
++    /// bookkeeping, which stays with the host: chain the next slot
++    /// up-front so a termination does not break the cadence, then run.
++    static func performForwardedAutomaticRefresh() async -> Bool
++    {
++        schedule()
++        return await runAutomaticRefresh()
++    }
++
++    static func handle(task: BGProcessingTask)
++    {
++        debugLog("[AutomaticRefresh] Task started")
++        // Always schedule the next run up-front so a crash/termination
++        // does not break the cadence.
++        schedule()
++        
++        let operation = Task.detached(priority: .background) {
++            await runAutomaticRefresh()
++        }
++        
++        task.expirationHandler = {
++            debugLog("[AutomaticRefresh] Task expired, cancelling")
++            operation.cancel()
++        }
++        
++        Task.detached {
++            let success = await operation.value
++            task.setTaskCompleted(success: success)
++            debugLog("[AutomaticRefresh] Task completed: \(success)")
++        }
++    }
++    
++    @discardableResult
++    private static func runAutomaticRefresh() async -> Bool
++    {
++        // Auth preflight + verification manifest (S4).
++        let manifest = await RefreshVerificationManifest.verify()
++        debugLog("[AutomaticRefresh] Verification manifest: \(manifest.summary)")
++        guard manifest.isValid else {
++            debugLog("[AutomaticRefresh] Preflight failed, skipping refresh")
++            recordSkippedAttempt(manifest: manifest)
++            return false
++        }
++        
++        let context = DatabaseManager.shared.persistentContainer.newBackgroundContext()
++        let installedApps: [InstalledApp] = await context.perform {
++            InstalledApp.fetchAppsForBackgroundRefresh(in: context)
++        }
++        
++        guard !installedApps.isEmpty else {
++            debugLog("[AutomaticRefresh] No apps need refreshing")
++            UserDefaults.standard.lastAutomaticRefreshDate = Date()
++            return true
++        }
++        
++        do {
++            let results = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<[String: Result<InstalledApp, Error>], Error>) in
++                do {
++                    _ = try AppManager.shared.backgroundRefresh(installedApps, presentsNotifications: true) { result in
++                        continuation.resume(with: result)
++                    }
++                } catch {
++                    continuation.resume(throwing: error)
++                }
++            }
++            
++            let failures = results.values.filter {
++                if case .failure = $0 { return true }
++                return false
++            }
++            debugLog("[AutomaticRefresh] Finished: \(results.count - failures.count)/\(results.count) succeeded")
++            UserDefaults.standard.lastAutomaticRefreshDate = Date()
++            // BackgroundRefreshAppsOperation already persisted a RefreshAttempt.
++            return failures.isEmpty
++        } catch {
++            debugLog("[AutomaticRefresh] Refresh failed: \(error.localizedDescription)")
++            recordFailedAttempt(error: error)
++            return false
++        }
++    }
++    
++    private static func recordSkippedAttempt(manifest: RefreshVerificationManifest)
++    {
++        recordSimpleAttempt(error: OperationError.invalidParameters("Automatic refresh skipped: \(manifest.summary)"))
++    }
++    
++    private static func recordFailedAttempt(error: Error)
++    {
++        recordSimpleAttempt(error: error)
++    }
++    
++    private static func recordSimpleAttempt(error: Error)
++    {
++        let context = DatabaseManager.shared.persistentContainer.newBackgroundContext()
++        context.performAndWait {
++            _ = RefreshAttempt(identifier: UUID().uuidString, result: .failure(error), context: context)
++            try? context.save()
++        }
++    }
++}
+diff --git a/SideStore/Core/BackgroundRefresh/AutomaticRefreshService.swift b/SideStore/Core/BackgroundRefresh/AutomaticRefreshService.swift
+new file mode 100644
+index 0000000..871f6c2
+--- /dev/null
++++ b/SideStore/Core/BackgroundRefresh/AutomaticRefreshService.swift
+@@ -0,0 +1,57 @@
++//
++//  AutomaticRefreshService.swift
++//  SideStore
++//
++//  Host-forwarded automatic refresh entry point.
++//
++//  In LiveContainer+SideStore, iOS wakes the host app when the
++//  BGProcessingTask fires, never the guest. The host (AutomaticRefreshBridge
++//  in SideStoreSupport) starts the built-in SideStore in LiveProcess and
++//  forwards the firing over the existing refresh XPC channel; the guest-side
++//  XPCClient resolves this class by name and calls
++//  performAutomaticRefreshWithServer:.
++//
++//  This is intentionally only the automatic-refresh entry. The manual /
++//  shortcut refresh keeps using Ultimate's existing routing
++//  (performRefreshForReal -> RefreshAllAppsIntent by mangled name), so no
++//  SideStoreClient refresh service is ported.
++//
++
++import Foundation
++
++@objc(SideStoreRefreshService)
++public final class SideStoreRefreshService: NSObject
++{
++    /// Runs one automatic refresh cycle (auth preflight, due apps only,
++    /// last-run bookkeeping) and reports back through the host's
++    /// RefreshServer `finish:` selector. The server is the XPC proxy to
++    /// the host's RefreshHandler; its protocol lives in the host's
++    /// SideStoreSupport framework, so it is called dynamically rather
++    /// than through a duplicated protocol declaration.
++    @objc(performAutomaticRefreshWithServer:)
++    public static func performAutomaticRefresh(server: NSObject)
++    {
++        Task {
++            // The host forwards as soon as the guest finishes launching,
++            // but the guest's boot sequence (database + minimuxer start)
++            // runs asynchronously. Wait for both instead of letting the
++            // preflight manifest fail on a half-started process.
++            try? await DatabaseManager.shared.start()
++            for _ in 0..<30 {
++                if case .success(true) = await isMinimuxerReady() { break }
++                try? await Task.sleep(nanoseconds: 1_000_000_000)
++            }
++            let success = await AutomaticRefreshManager.performForwardedAutomaticRefresh()
++            finish(server: server, error: success ? nil : "Automatic refresh did not complete.")
++        }
++    }
++
++    private static func finish(server: NSObject, error: String?)
++    {
++        let selector = NSSelectorFromString("finish:")
++        guard server.responds(to: selector) else { return }
++        typealias FinishIMP = @convention(c) (AnyObject, Selector, NSString?) -> Void
++        let imp = unsafeBitCast(server.method(for: selector), to: FinishIMP.self)
++        imp(server, selector, error as NSString?)
++    }
++}
+diff --git a/SideStore/Core/BackgroundRefresh/RefreshVerificationManifest.swift b/SideStore/Core/BackgroundRefresh/RefreshVerificationManifest.swift
+new file mode 100644
+index 0000000..c449782
+--- /dev/null
++++ b/SideStore/Core/BackgroundRefresh/RefreshVerificationManifest.swift
+@@ -0,0 +1,102 @@
++//
++//  RefreshVerificationManifest.swift
++//  SideStore
++//
++//  Auth preflight + verification manifest for automatic background refresh.
++//  Records what was checked before a background run so failures are diagnosable.
++//
++
++import Foundation
++
++/// Result of the preflight checks run before an automatic background refresh.
++struct RefreshVerificationManifest: Codable
++{
++    var date: Date
++    var hasActiveTeam: Bool
++    var hasPairingFile: Bool
++    var minimuxerReady: Bool
++    var failureReason: String?
++    
++    var isValid: Bool {
++        hasActiveTeam && hasPairingFile && minimuxerReady
++    }
++    
++    var summary: String {
++        var parts = [String]()
++        parts.append("team=\(hasActiveTeam ? "ok" : "missing")")
++        parts.append("pairing=\(hasPairingFile ? "ok" : "missing")")
++        parts.append("minimuxer=\(minimuxerReady ? "ok" : "not-ready")")
++        if let reason = failureReason {
++            parts.append("reason=\(reason)")
++        }
++        return parts.joined(separator: " ")
++    }
++    
++    /// Runs the preflight checks. Must be cheap: no network, no signing.
++    static func verify() async -> RefreshVerificationManifest
++    {
++        var manifest = RefreshVerificationManifest(
++            date: Date(),
++            hasActiveTeam: false,
++            hasPairingFile: false,
++            minimuxerReady: false,
++            failureReason: nil
++        )
++        
++        // 1. An Apple team must be signed in.
++        let context = DatabaseManager.shared.persistentContainer.newBackgroundContext()
++        let hasTeam: Bool = await context.perform {
++            DatabaseManager.shared.activeTeam(in: context) != nil
++        }
++        manifest.hasActiveTeam = hasTeam
++        guard hasTeam else {
++            manifest.failureReason = "No active team"
++            persist(manifest)
++            return manifest
++        }
++        
++        // 2. A pairing file must be available for the device.
++        // Reuse the same lookup the boot flow uses.
++        // Community base has no AppBootManager.getSavedPairingFile(); the
++        // pairing manager's fetch is the same lookup the boot flow uses
++        // (it also honours isPairingReset).
++        let hasPairing = PairingFileManager.shared.fetchPairingFile() != nil
++        manifest.hasPairingFile = hasPairing
++        guard hasPairing else {
++            manifest.failureReason = "No pairing file"
++            persist(manifest)
++            return manifest
++        }
++        
++        // 3. Minimuxer must report ready (this also runs transport selection).
++        let readyResult = await isMinimuxerReady()
++        switch readyResult {
++        case .success(let ready):
++            manifest.minimuxerReady = ready
++            if !ready {
++                manifest.failureReason = "Minimuxer not ready (transport unchecked)"
++            }
++        case .failure(let error):
++            manifest.minimuxerReady = false
++            manifest.failureReason = error.localizedDescription
++        }
++        
++        persist(manifest)
++        return manifest
++    }
++    
++    private static func persist(_ manifest: RefreshVerificationManifest)
++    {
++        if let data = try? JSONEncoder().encode(manifest),
++           let json = String(data: data, encoding: .utf8) {
++            UserDefaults.standard.lastRefreshVerificationManifest = json
++        }
++    }
++    
++    static func loadLast() -> RefreshVerificationManifest?
++    {
++        guard let json = UserDefaults.standard.lastRefreshVerificationManifest,
++              let data = json.data(using: .utf8) else { return nil }
++        return try? JSONDecoder().decode(RefreshVerificationManifest.self, from: data)
++    }
++}
+diff --git a/SideStore/Views/Settings/AppRefresh/RefreshScheduleView.swift b/SideStore/Views/Settings/AppRefresh/RefreshScheduleView.swift
+new file mode 100644
+index 0000000..f33fc03
+--- /dev/null
++++ b/SideStore/Views/Settings/AppRefresh/RefreshScheduleView.swift
+@@ -0,0 +1,100 @@
++//
++//  RefreshScheduleView.swift
++//  SideStore
++//
++//  Settings UI for the automatic background refresh schedule.
++//
++
++import SwiftUI
++
++struct RefreshScheduleView: View
++{
++    @AppStorage("isAutomaticRefreshEnabled") private var isEnabled = true
++    @AppStorage("automaticRefreshIntervalHours") private var intervalHours = 24.0
++    
++    @State private var lastRun: Date?
++    @State private var earliestEligible: Date?
++    @State private var lastManifestSummary: String?
++    
++    private let intervalOptions: [Double] = [6, 12, 24, 48]
++    
++    var body: some View
++    {
++        List {
++            Section {
++                Toggle(NSLocalizedString("Automatic Refresh", comment: ""), isOn: $isEnabled)
++                    .onChange(of: isEnabled) { _ in reschedule() }
++            } footer: {
++                Text(NSLocalizedString("Automatically refresh apps in the background when the system allows it.", comment: ""))
++            }
++            
++            Section {
++                Picker(NSLocalizedString("Refresh Interval", comment: ""), selection: $intervalHours) {
++                    ForEach(intervalOptions, id: \.self) { hours in
++                        Text(intervalLabel(hours)).tag(hours)
++                    }
++                }
++                .onChange(of: intervalHours) { _ in reschedule() }
++            }
++            
++            Section {
++                HStack {
++                    Text(NSLocalizedString("Earliest Eligible Refresh", comment: ""))
++                    Spacer()
++                    Text(earliestEligibleText)
++                        .foregroundColor(.secondary)
++                }
++                HStack {
++                    Text(NSLocalizedString("Last Automatic Refresh", comment: ""))
++                    Spacer()
++                    Text(lastRunText)
++                        .foregroundColor(.secondary)
++                }
++            } footer: {
++                // Never promise an exact time: the system decides when to run.
++                Text(NSLocalizedString("The system decides the actual run time. This is only the earliest time a refresh may start.", comment: ""))
++            }
++            
++            if let manifestSummary = lastManifestSummary {
++                Section(NSLocalizedString("Last Verification", comment: "")) {
++                    Text(manifestSummary)
++                        .font(.footnote)
++                        .foregroundColor(.secondary)
++                }
++            }
++        }
++        .navigationTitle(NSLocalizedString("Refresh Schedule", comment: ""))
++        .navigationBarTitleDisplayMode(.inline)
++        .onAppear(perform: reload)
++    }
++    
++    private func intervalLabel(_ hours: Double) -> String
++    {
++        let format = NSLocalizedString("Every %d hours", comment: "")
++        return String(format: format, Int(hours))
++    }
++    
++    private var earliestEligibleText: String {
++        guard isEnabled else { return NSLocalizedString("Disabled", comment: "") }
++        guard let date = earliestEligible else { return "–" }
++        return DateFormatter.localizedString(from: date, dateStyle: .medium, timeStyle: .short)
++    }
++    
++    private var lastRunText: String {
++        guard let date = lastRun else { return NSLocalizedString("Never", comment: "") }
++        return DateFormatter.localizedString(from: date, dateStyle: .medium, timeStyle: .short)
++    }
++    
++    private func reload()
++    {
++        lastRun = UserDefaults.standard.lastAutomaticRefreshDate
++        earliestEligible = AutomaticRefreshManager.earliestEligibleDate
++        lastManifestSummary = RefreshVerificationManifest.loadLast()?.summary
++    }
++    
++    private func reschedule()
++    {
++        AutomaticRefreshManager.schedule()
++        reload()
++    }
++}

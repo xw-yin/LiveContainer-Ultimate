@@ -26,6 +26,18 @@ xw-yin/minimuxer、xw-yin/SideSign 只读，不在本仓的同步链上被修改
 SideStorePatches、workflow 还是 LiveContainer 子树，与本地改动
 重叠处人工合并，防静默丢功能（尤其 SideStoreHooks.m / LCUtils.m）。
 
+## 阶段 3：BG 自动刷新 + 快捷指令免登录
+
+宿主侧在 `LiveContainer/SideStoreSupport/AutomaticRefreshBridge.swift`
+注册 `com.SideStore.SideStore.automatic-refresh`（Info.plist
+`BGTaskSchedulerPermittedIdentifiers` 含此标识，与 Ultimate 自有的
+`com.kdt.livecontainer.pairing` / `bgtask.*` 并存），触发时经现有
+refresh XPC 通道转交 guest 的 `SideStoreRefreshService`
+（`performAutomaticRefreshWithServer:`，SideStore 补丁内）。
+手动/快捷指令刷新仍走 Ultimate 的 `performRefreshForReal` →
+RefreshAllAppsIntent 路由，未搬 SideStoreClient 整套。
+keychain 登录共享补丁（6dd5d0a2）在同一 stage3 补丁内。
+
 ## 构建
 
 push main（忽略 docs/md/loopback-overrides）或手动 workflow_dispatch，
