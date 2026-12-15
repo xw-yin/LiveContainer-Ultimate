@@ -103,6 +103,24 @@ set -euo pipefail
 #      FetchSource/UpdateKnownSources) already exists in the community
 #      base, and EMProxy start stays awaited inside the detached startup
 #      task as in the fork's final form, so neither needs a hunk here.
+#  11. Batch 6 (final-tree diff sweep): tree-level diff of the patched
+#      base against xw-yin/SideStore develop 076a50a7, porting every
+#      remaining fork-only change commit-level inventory missed —
+#      default-source deletion, IPA multi-import queue, safe-area
+#      layout group, source-refresh toast silence, batch-update
+#      conflict guard, embedded-app cache recovery, fileURL fallback
+#      chain, intent ensureMinimuxerStarted + continuation fix,
+#      certificate host fallback, Stage bundle recovery, fingerprint
+#      backfill, expiration-warning max-date, dumpProfiles empty-zip
+#      detection, MinimuxerError.failureReason, Anisette/Connection/
+#      WirelessPair/HealthCheck page fixes, ~20 files of localization
+#      wrapping, and the fork's handwritten zh-Hans Localizable.strings
+#      (2238 entries; storyboard strings stay with the host compile).
+#      Deliberately not carried: host-identity blocks (Ultimate host
+#      routing/swizzle contract), Bonjour V2 + LiveContainerSupport
+#      dead code, ExperimentalFeatures duplicate Cellular Refresh row,
+#      and base-newer equivalents (AppID appendTeamID default, status
+#      dot, screenshot centering).
 # The former tiered portal fallback patch is dropped: GetMoreRAM's
 # free-team fallback in FetchProvisioningProfilesOperation supersedes it.
 
@@ -162,6 +180,7 @@ apply_patch "$TARGET_DIR" sidestore-batch2-pages.patch
 apply_patch "$TARGET_DIR" sidestore-batch3-behavior.patch
 apply_patch "$TARGET_DIR" sidestore-batch4-appearance-i18n.patch
 apply_patch "$TARGET_DIR" sidestore-batch5-startup-sources.patch
+apply_patch "$TARGET_DIR" sidestore-batch6-tree-diff.patch
 
 echo "==> Verifying applied diffs"
 git -C "$TARGET_DIR/Dependencies/SideSign" diff --stat
