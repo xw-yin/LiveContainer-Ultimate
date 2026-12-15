@@ -1,8 +1,8 @@
-/* SideStore 0.7.0 (044bd72a) Sources.strings Simplified Chinese (zh-Hans) */
+/* SideStore Simplified Chinese (zh-Hans) Sources.strings — merged from xw-yin/SideStore (batch 4) */
 
-"xPv-dc-X4v.title" = "软件源";
-"rUb-ON-AON.title" = "全部应用";
-"FGB-cd-Vkd.title" = "全部资讯";
-"Wm7-1O-FkD.title" = "软件源";
-"Noh-fc-wch.title" = "软件源";
-"v46-dC-g7e.title" = "添加软件源";
+"FGB-cd-Vkd.title" = "所有新闻";
+"Noh-fc-wch.title" = "来源";
+"Wm7-1O-FkD.title" = "来源";
+"rUb-ON-AON.title" = "所有 App";
+"v46-dC-g7e.title" = "添加来源";
+"xPv-dc-X4v.title" = "来源";

@@ -72,6 +72,21 @@ set -euo pipefail
 #      SignInHandler/SignInFlowHandler — this base has no silentSignIn,
 #      so the guard fails clearly at authenticationLoop; d32f443a's
 #      noInstalledApps catch already exists in the intents).
+#   9. Batch 4 (appearance + zh-Hans, final-tree semantics): adaptive
+#      system colors throughout Settings and subviews (53cd997a/584492b5/
+#      e52a37ce/ce84a2e7/ce4d0900 + later color commits; SettingsBackground
+#      colorset becomes white/dark-gray, purple settings theme dropped),
+#      Settings storyboard + view controller taken from the fork final
+#      tree — Patreon/support, Change App Icon (display), and How it works
+#      (instructions) sections removed, batch 1 tvOS row guards re-added;
+#      the language entry lives on the host side (Ultimate 21-language
+#      settings) and is untouched, ThemeManager/ThemePicker stay. Also
+#      InsetGroup cell restyle, ConsoleLog adaptive theme, auth/licenses/
+#      error-log appearance, tab titles localized, and the fork's
+#      NSLocalizedString/LocalizedStringKey wrapping so the merged
+#      zh-Hans Localizable table (SideStorePatches/zh-Hans) actually
+#      reaches SwiftUI/UIKit strings. Stale storyboard oids from the
+#      removed sections are dropped from every locale's Settings.strings.
 # The former tiered portal fallback patch is dropped: GetMoreRAM's
 # free-team fallback in FetchProvisioningProfilesOperation supersedes it.
 
@@ -129,6 +144,7 @@ apply_patch "$TARGET_DIR" sidestore-stage3-automatic-refresh-keychain.patch
 apply_patch "$TARGET_DIR" sidestore-batch1-paid-certificate.patch
 apply_patch "$TARGET_DIR" sidestore-batch2-pages.patch
 apply_patch "$TARGET_DIR" sidestore-batch3-behavior.patch
+apply_patch "$TARGET_DIR" sidestore-batch4-appearance-i18n.patch
 
 echo "==> Verifying applied diffs"
 git -C "$TARGET_DIR/Dependencies/SideSign" diff --stat

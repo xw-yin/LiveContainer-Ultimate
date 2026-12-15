@@ -41,6 +41,17 @@ compile_locale() {
   compile_ib "AltStore/My Apps/UpdateCollectionViewCell.xib" "$strings_dir" UpdateCollectionViewCell nib "$locale_dir"
   compile_ib "AltStore/Settings/AboutPatreonHeaderView.xib" "$strings_dir" AboutPatreonHeaderView nib "$locale_dir"
   compile_ib "AltStore/Settings/SettingsHeaderFooterView.xib" "$strings_dir" SettingsHeaderFooterView nib "$locale_dir"
+  # Optional per-locale tables (currently zh-Hans only, batch 4): App
+  # Shortcuts phrases, legacy RefreshAll intent strings, and the source
+  # header xib. Locales without them keep the English fallback.
+  if [ -f "$strings_dir/SourceHeaderView.strings" ]; then
+    compile_ib "AltStore/Sources/Components/SourceHeaderView.xib" "$strings_dir" SourceHeaderView nib "$locale_dir"
+  fi
+  for table in AppShortcuts Intents; do
+    if [ -f "$strings_dir/$table.strings" ]; then
+      plutil -convert binary1 -o "$locale_dir/$table.strings" "$strings_dir/$table.strings"
+    fi
+  done
   echo "==> Compiled SideStore storyboards and strings for $locale"
 }
 

@@ -1,4 +1,5 @@
-/* SideStore 0.7.0 (044bd72a) SettingsHeaderFooterView.strings Simplified Chinese (zh-Hans) */
+/* SideStore Simplified Chinese (zh-Hans) SettingsHeaderFooterView.strings — merged from xw-yin/SideStore (batch 4) */
 
-"rLj-Ff-ZTt.text" = "账号";
+"eet-Hi-RU4.text" = "说明";
 "meg-d6-dbz.normalTitle" = "退出登录";
+"rLj-Ff-ZTt.text" = "账户";
