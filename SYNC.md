@@ -53,6 +53,23 @@ AppID 复选框弹窗（wildcard 默认不追加 Team ID）；原库无关改动
 （UI 改版、指纹兜底、刷新历史等）未带入。宿主 Info.plist 已含
 `_remotepairing-pairable-host._tcp`，配对权限检测无需另加。
 
+## 批二：页面（刷新记录 / AppID 弹窗 / 配对导入 / 设置页）
+
+`SideStorePatches/sidestore-batch2-pages.patch`（apply 顺序在批一之后）：
+刷新记录页卡片化 + 清空/左滑删除/长按复制（60c61909 + 6815e770，含
+`DatabaseManager.purgeRefreshAttempts` 与 storyboard 改 insetGrouped，
+不动 oid）；App ID 自定义液态玻璃弹窗（d4182562 + 106807d4 键盘避让），
+适配点是 wildcard 企业签仍默认不追加 Team ID（原库弹窗硬编码勾选，
+搬运时改为调用方传入初始勾选）；配对文件多选导入（5da40e1a，只取
+composite 相关 hunk，原库强制协议的改动未带入，双协议仍都显示）；
+UserCustomizations 增量（深浅色适配 + 50683553 ODA 库/adi.pb 状态）；
+配对管理页 inset 化（09779fb4，SettingsRowStyle 批一已带入）。
+网络发现 V2 未搬：原库里 V2 无入口引用（入口与 minimuxer/JIT/无线配对
+消费方都走 V1），且 V2 的 `resolveFirstService` 缺
+domain/isPreferredCandidate 参数，接不上 minimuxer 栈的回环优先发现。
+zh-Hans 新字符串已补进 `SideStorePatches/zh-Hans/Localizable.strings`
+（原库手写译文）。
+
 ## 构建
 
 push main（忽略 docs/md/loopback-overrides）或手动 workflow_dispatch，

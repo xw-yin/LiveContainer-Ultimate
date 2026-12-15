@@ -34,6 +34,22 @@ set -euo pipefail
 #      base AppID checkbox alert (wildcard defaults appendTeamID off), and
 #      unrelated fork changes (UI redesign, fingerprint fallbacks, refresh
 #      history) are not carried over.
+#   7. Batch 2 (pages): Refresh Attempts inset-grouped cards + clear-all /
+#      swipe-delete / long-press copy (60c61909 + 6815e770, incl.
+#      DatabaseManager.purgeRefreshAttempts and the storyboard style flip,
+#      no oid changes), Liquid Glass AppID customization dialog
+#      (d4182562 + 106807d4 keyboard avoidance; adapted so wildcard
+#      enterprise still defaults appendTeamID off, unlike the fork's
+#      hardcoded checked=true), composite pairing-file multi-select import
+#      (5da40e1a; only the composite hunks, the fork's protocol-forcing
+#      changes are not carried over), UserCustomizations increments
+#      (light/dark colors + 50683553 ODA/adi.pb status), Pairing File
+#      Management inset-grouped list (09779fb4; SettingsRowStyle already
+#      arrived with batch 1). BonjourDiscovery V2 is NOT carried over: it
+#      is unreachable dead code in the fork (entry and minimuxer/JIT/
+#      wireless-pair consumers all use V1) and its resolveFirstService
+#      lacks the domain/isPreferredCandidate parameters the minimuxer
+#      stack's loopback-preferring discovery relies on.
 # The former tiered portal fallback patch is dropped: GetMoreRAM's
 # free-team fallback in FetchProvisioningProfilesOperation supersedes it.
 
@@ -89,6 +105,7 @@ apply_patch "$TARGET_DIR" sidestore-9a802621-foreground-reconnect.patch
 apply_patch "$TARGET_DIR" sidestore-6c257acf-getmoreram-adapted.patch
 apply_patch "$TARGET_DIR" sidestore-stage3-automatic-refresh-keychain.patch
 apply_patch "$TARGET_DIR" sidestore-batch1-paid-certificate.patch
+apply_patch "$TARGET_DIR" sidestore-batch2-pages.patch
 
 echo "==> Verifying applied diffs"
 git -C "$TARGET_DIR/Dependencies/SideSign" diff --stat

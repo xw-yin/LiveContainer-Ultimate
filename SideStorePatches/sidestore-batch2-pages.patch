@@ -1,0 +1,2016 @@
+diff --git a/AltStore/Core/Model/DatabaseManager/DatabaseManager.swift b/AltStore/Core/Model/DatabaseManager/DatabaseManager.swift
+index e5b1afe..6ecff43 100644
+--- a/AltStore/Core/Model/DatabaseManager/DatabaseManager.swift
++++ b/AltStore/Core/Model/DatabaseManager/DatabaseManager.swift
+@@ -134,6 +134,15 @@ public class DatabaseManager: @unchecked Sendable
+         }
+     }
+ 
++    public func purgeRefreshAttempts() async throws
++    {
++        try await self.persistentContainer.performBackgroundTask { context in
++            let refreshAttempts = RefreshAttempt.all(in: context, requestProperties: [\.returnsObjectsAsFaults: true])
++            refreshAttempts.forEach { context.delete($0) }
++            try context.save()
++        }
++    }
++
+     
+     public func updateFeaturedSortIDs() async
+     {
+diff --git a/AltStore/Settings/RefreshAttemptsViewController.swift b/AltStore/Settings/RefreshAttemptsViewController.swift
+index 159953d..930b8b0 100644
+--- a/AltStore/Settings/RefreshAttemptsViewController.swift
++++ b/AltStore/Settings/RefreshAttemptsViewController.swift
+@@ -32,9 +32,116 @@ final class RefreshAttemptsViewController: UITableViewController
+     {
+         super.viewDidLoad()
+         
++        self.title = NSLocalizedString("Refresh Attempts", comment: "")
++        self.navigationItem.largeTitleDisplayMode = .always
++        
++        let clearButton = UIBarButtonItem(image: UIImage(systemName: "trash"), style: .plain, target: self, action: #selector(clearRefreshAttempts(_:)))
++        clearButton.accessibilityLabel = NSLocalizedString("Delete All", comment: "")
++        self.navigationItem.rightBarButtonItem = clearButton
++        
+         self.tableView.dataSource = self.dataSource
+         self.dataSource.contentView = self.tableView
+     }
++    
++    @objc
++    private func clearRefreshAttempts(_ sender: UIBarButtonItem)
++    {
++        #if os(tvOS)
++        let style: UIAlertController.Style = .alert
++        #else
++        let style: UIAlertController.Style = .actionSheet
++        #endif
++        let alertController = UIAlertController(title: NSLocalizedString("Are you sure you want to delete all refresh attempts?", comment: ""), message: nil, preferredStyle: style)
++        alertController.popoverPresentationController?.barButtonItem = sender
++        alertController.addAction(.cancel)
++        alertController.addAction(UIAlertAction(title: NSLocalizedString("Delete All", comment: ""), style: .destructive) { _ in
++            Task {
++                await self.deleteAllRefreshAttempts()
++            }
++        })
++        self.present(alertController, animated: true)
++    }
++    
++    private func deleteAllRefreshAttempts() async
++    {
++        do
++        {
++            try await DatabaseManager.shared.purgeRefreshAttempts()
++        }
++        catch
++        {
++            let alertController = UIAlertController(
++                title: NSLocalizedString("Failed to Delete Refresh Attempts", comment: ""),
++                message: error.localizedDescription,
++                preferredStyle: .alert
++            )
++            alertController.addAction(.ok)
++            self.present(alertController, animated: true)
++        }
++    }
++}
++
++extension RefreshAttemptsViewController
++{
++    #if !os(tvOS)
++    override func tableView(_ tableView: UITableView, trailingSwipeActionsConfigurationForRowAt indexPath: IndexPath) -> UISwipeActionsConfiguration?
++    {
++        let deleteAction = UIContextualAction(style: .destructive, title: NSLocalizedString("Delete", comment: "")) { _, _, completion in
++            let attempt = self.dataSource.item(at: indexPath)
++            DatabaseManager.shared.persistentContainer.performBackgroundTask { context in
++                do
++                {
++                    let attempt = context.object(with: attempt.objectID) as! RefreshAttempt
++                    context.delete(attempt)
++                    
++                    try context.save()
++                    DispatchQueue.main.async {
++                        completion(true)
++                    }
++                }
++                catch
++                {
++                    debugLog("[SideStore] Failed to delete RefreshAttempt \(attempt.objectID): \(error)")
++                    DispatchQueue.main.async {
++                        completion(false)
++                    }
++                }
++            }
++        }
++        
++        let configuration = UISwipeActionsConfiguration(actions: [deleteAction])
++        configuration.performsFirstActionWithFullSwipe = false
++        return configuration
++    }
++
++    override func tableView(_ tableView: UITableView, contextMenuConfigurationForRowAt indexPath: IndexPath, point: CGPoint) -> UIContextMenuConfiguration?
++    {
++        let attempt = self.dataSource.item(at: indexPath)
++        let errorDescription = attempt.errorDescription ?? ""
++        guard !errorDescription.isEmpty else { return nil }
++
++        return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in
++            let copyAction = UIAction(title: NSLocalizedString("Copy Error Message", comment: ""), image: UIImage(systemName: "doc.on.doc")) { _ in
++                UIPasteboard.general.string = errorDescription
++            }
++            return UIMenu(title: "", children: [copyAction])
++        }
++    }
++
++    override func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath)
++    {
++        tableView.deselectRow(at: indexPath, animated: true)
++        let attempt = self.dataSource.item(at: indexPath)
++        if let errorDescription = attempt.errorDescription, !errorDescription.isEmpty {
++            UIPasteboard.general.string = errorDescription
++            let alert = UIAlertController(title: nil, message: NSLocalizedString("Copied to Clipboard", comment: ""), preferredStyle: .alert)
++            self.present(alert, animated: true)
++            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
++                alert.dismiss(animated: true)
++            }
++        }
++    }
++    #endif
+ }
+ 
+ private extension RefreshAttemptsViewController
+diff --git a/AltStore/Settings/Settings.storyboard b/AltStore/Settings/Settings.storyboard
+index 46b0f2d..5d99d3d 100644
+--- a/AltStore/Settings/Settings.storyboard
++++ b/AltStore/Settings/Settings.storyboard
+@@ -1521,10 +1521,10 @@
+         <scene sceneID="mm0-Eb-bBO">
+             <objects>
+                 <tableViewController id="GBh-rB-juy" customClass="RefreshAttemptsViewController" customModule="SideStore" customModuleProvider="target" sceneMemberID="viewController">
+-                    <tableView key="view" clipsSubviews="YES" contentMode="scaleToFill" alwaysBounceVertical="YES" dataMode="prototypes" style="plain" separatorStyle="default" rowHeight="-1" estimatedRowHeight="-1" sectionHeaderHeight="28" sectionFooterHeight="28" id="sPX-D2-9uY">
++                    <tableView key="view" clipsSubviews="YES" contentMode="scaleToFill" alwaysBounceVertical="YES" dataMode="prototypes" style="insetGrouped" separatorStyle="default" rowHeight="-1" estimatedRowHeight="-1" sectionHeaderHeight="28" sectionFooterHeight="28" id="sPX-D2-9uY">
+                         <rect key="frame" x="0.0" y="0.0" width="402" height="874"/>
+                         <autoresizingMask key="autoresizingMask" widthSizable="YES" heightSizable="YES"/>
+-                        <color key="backgroundColor" white="1" alpha="1" colorSpace="custom" customColorSpace="genericGamma22GrayColorSpace"/>
++                        <color key="backgroundColor" systemColor="systemGroupedBackgroundColor"/>
+                         <prototypes>
+                             <tableViewCell clipsSubviews="YES" contentMode="scaleToFill" preservesSuperviewLayoutMargins="YES" selectionStyle="default" indentationWidth="10" reuseIdentifier="Cell" id="8Xf-RE-QJx" customClass="RefreshAttemptTableViewCell">
+                                 <rect key="frame" x="0.0" y="50" width="402" height="73.333335876464844"/>
+diff --git a/AltStore/Settings/tvOS/Settings.storyboard b/AltStore/Settings/tvOS/Settings.storyboard
+index 597542a..3b1f63a 100644
+--- a/AltStore/Settings/tvOS/Settings.storyboard
++++ b/AltStore/Settings/tvOS/Settings.storyboard
+@@ -1480,10 +1480,10 @@
+         <scene sceneID="mm0-Eb-bBO">
+             <objects>
+                 <tableViewController id="GBh-rB-juy" customClass="RefreshAttemptsViewController" customModule="SideStore" customModuleProvider="target" sceneMemberID="viewController">
+-                    <tableView key="view" clipsSubviews="YES" contentMode="scaleToFill" alwaysBounceVertical="YES" dataMode="prototypes" style="plain" separatorStyle="default" rowHeight="-1" estimatedRowHeight="-1" sectionHeaderHeight="28" sectionFooterHeight="28" id="sPX-D2-9uY">
++                    <tableView key="view" clipsSubviews="YES" contentMode="scaleToFill" alwaysBounceVertical="YES" dataMode="prototypes" style="insetGrouped" separatorStyle="default" rowHeight="-1" estimatedRowHeight="-1" sectionHeaderHeight="28" sectionFooterHeight="28" id="sPX-D2-9uY">
+                         <rect key="frame" x="0.0" y="0.0" width="402" height="874"/>
+                         <autoresizingMask key="autoresizingMask" widthSizable="YES" heightSizable="YES"/>
+-                        <color key="backgroundColor" white="1" alpha="1" colorSpace="custom" customColorSpace="genericGamma22GrayColorSpace"/>
++                        <color key="backgroundColor" systemColor="systemGroupedBackgroundColor"/>
+                         <prototypes>
+                             <tableViewCell clipsSubviews="YES" contentMode="scaleToFill" preservesSuperviewLayoutMargins="YES" selectionStyle="default" indentationWidth="10" reuseIdentifier="Cell" id="8Xf-RE-QJx" customClass="RefreshAttemptTableViewCell">
+                                 <rect key="frame" x="0.0" y="50" width="402" height="73.333335876464844"/>
+diff --git a/SideStore/Core/Anisette/OnDeviceAnisetteManager.swift b/SideStore/Core/Anisette/OnDeviceAnisetteManager.swift
+index 03cc650..c7fcc7e 100644
+--- a/SideStore/Core/Anisette/OnDeviceAnisetteManager.swift
++++ b/SideStore/Core/Anisette/OnDeviceAnisetteManager.swift
+@@ -43,6 +43,23 @@ public actor OnDeviceAnisetteManager {
+         provider.isReady()
+     }
+ 
++    public nonisolated var hasProvisionedAdiPb: Bool {
++        if let base64Blob = AnisetteConfigManager.shared.anisetteAdiBlob,
++           let decoded = Data(base64Encoded: base64Blob, options: .ignoreUnknownCharacters),
++           !decoded.isEmpty {
++            return true
++        }
++        return false
++    }
++
++    public nonisolated var provisionedAdiPbSize: Int {
++        if let base64Blob = AnisetteConfigManager.shared.anisetteAdiBlob,
++           let decoded = Data(base64Encoded: base64Blob, options: .ignoreUnknownCharacters) {
++            return decoded.count
++        }
++        return 0
++    }
++
+     public func fetchAnisetteData() async throws -> ALTAnisetteData {
+         debugLog("[OnDeviceAnisetteManager] [Fetch] Fetching on-device Anisette headers...")
+ 
+diff --git a/SideStore/Core/Pairing/PairingFileManager.swift b/SideStore/Core/Pairing/PairingFileManager.swift
+index 35fb543..544e8d6 100644
+--- a/SideStore/Core/Pairing/PairingFileManager.swift
++++ b/SideStore/Core/Pairing/PairingFileManager.swift
+@@ -178,6 +178,61 @@ final class PairingFileManager: NSObject {
+         persistedActiveProtocol = parsed.mode
+     }
+ 
++    // Composite (dual-protocol) pairing files, e.g. exported by iLoader, carry
++    // both a Lockdown record and a RemotePairing record in one plist. Returns
++    // every protocol the content fully satisfies; count > 1 means composite.
++    // Note: the key sets below must stay in sync with the required keys in
++    // minimuxer's PairingFile.swift (RPPairingFile / LockdownPairingFile).
++    nonisolated func compositeModes(in content: String) -> [PairingProtocol] {
++        var modes: [PairingProtocol] = []
++        if (try? PairingFileParser.parse(content: content, preferred: .lockdown)) != nil {
++            modes.append(.lockdown)
++        }
++        if (try? PairingFileParser.parse(content: content, preferred: .rppairing)) != nil {
++            modes.append(.rppairing)
++        }
++        return modes
++    }
++
++    // Splits a composite plist into one file per selected protocol and saves
++    // each via the normal save path (overwrite, App Group mirror). Keys that
++    // belong to neither protocol are kept in both subsets so no data is lost.
++    // Intentionally does not touch persistedActiveProtocol: the caller decides.
++    func importComposite(content: String, modes: [PairingProtocol]) throws {
++        guard let data = content.data(using: .utf8),
++              let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
++              !plist.isEmpty
++        else {
++            throw PairingError.invalidPlist("The file could not be parsed as a property list (plist).")
++        }
++        // Must stay in sync with minimuxer's PairingFile.swift required keys.
++        let lockdownKeys: Set<String> = [
++            "WiFiMACAddress", "SystemBUID", "RootPrivateKey", "HostPrivateKey",
++            "HostID", "RootCertificate", "UDID", "EscrowBag",
++            "HostCertificate", "DeviceCertificate"
++        ]
++        let remotePairingKeys: Set<String> = ["private_key", "public_key", "identifier"]
++
++        for mode in modes {
++            let excluded: Set<String>
++            switch mode {
++            case .lockdown: excluded = remotePairingKeys
++            case .rppairing: excluded = lockdownKeys
++            case .unknown: continue
++            }
++            let subset = plist.filter { !excluded.contains($0.key) }
++            guard !subset.isEmpty else { continue }
++            let subsetData = try PropertyListSerialization.data(fromPropertyList: subset, format: .xml, options: 0)
++            guard let subsetContent = String(data: subsetData, encoding: .utf8) else {
++                throw PairingError.unreadable("UTF-8 encoding failed")
++            }
++            // Validate before writing: a subset missing required keys is a bug, fail loudly.
++            _ = try PairingFileParser.parse(content: subsetContent, preferred: mode)
++            _ = try savePairingFile(contents: subsetContent, preferred: mode)
++            debugLog("[PairingFile] Imported \(mode.rawValue) subset from composite pairing file.")
++        }
++    }
++
+     func deletePairingFile(for mode: PairingProtocol) {
+         let fileURL = pairingFileURL(for: mode)
+         let fm = FileManager.default
+diff --git a/SideStore/Handlers/PipelineHandler.swift b/SideStore/Handlers/PipelineHandler.swift
+index 7a7ddb5..f18bf55 100644
+--- a/SideStore/Handlers/PipelineHandler.swift
++++ b/SideStore/Handlers/PipelineHandler.swift
+@@ -84,7 +84,6 @@ final class PipelineHandler: PipelineExecutionHandler,
+         }
+     }
+     
+-    
+     @MainActor
+     func resolveBundleIDMismatch(targetID: String, activeEffectiveID: String) async -> Bool {
+         guard let presenter = self.activePresenter else {
+@@ -145,7 +144,7 @@ final class PipelineHandler: PipelineExecutionHandler,
+                 firstSentence = NSLocalizedString("Non-developer Apple IDs are limited to creating 10 App IDs per week.", comment: "")
+             }
+             
+-            let message = firstSentence + " " + NSLocalizedString("Would you like to remove this app's extensions so they don't count towards your limit? There are \(appBundle.appExtensions.count) Extensions", comment: "")
++            let message = firstSentence + " " + String(format: NSLocalizedString("Would you like to remove this app's extensions so they don't count towards your limit? There are %d Extensions", comment: ""), appBundle.appExtensions.count)
+             
+             let alertController = UIAlertController(title: NSLocalizedString("App Contains Extensions", comment: ""), message: message, preferredStyle: .alert)
+             alertController.addAction(UIAlertAction(title: UIAlertAction.cancel.title, style: UIAlertAction.cancel.style, handler: { _ in
+@@ -220,10 +219,8 @@ final class PipelineHandler: PipelineExecutionHandler,
+         await withCheckedContinuation { continuation in
+             Task { @MainActor in
+                 let alert = UIAlertController(
+-                    title: "Finish Refresh",
+-                    message: """
+-                    To finish refreshing, SideStore must be moved to the background. To do this, you can either go to the Home Screen manually or by hitting Continue. Please reopen SideStore after doing this.
+-                    """,
++                    title: NSLocalizedString("Finish Refresh", comment: ""),
++                    message: NSLocalizedString("To finish refreshing, SideStore must be moved to the background. To do this, you can either go to the Home Screen manually or by hitting Continue. Please reopen SideStore after doing this.", comment: ""),
+                     preferredStyle: .alert
+                 )
+                 alert.addAction(UIAlertAction(title: NSLocalizedString("Continue", comment: ""), style: .default, handler: { _ in
+@@ -387,16 +384,7 @@ final class PipelineHandler: PipelineExecutionHandler,
+         guard let presenter = self.activePresenter else {
+             return (initialBundleID, !isWildcardEnterprise)
+         }
+-        
+-        let titleText = NSLocalizedString("AppID Customization", comment: "")
+-        let messageText = NSLocalizedString("Customize the AppID if required and press 'Confirm' to proceed.", comment: "")
+-        
+-        let alert = UIAlertController(
+-            title: titleText,
+-            message: messageText,
+-            preferredStyle: .alert
+-        )
+-        
++
+         let resolvedTeam: ALTTeam
+         if let team {
+             resolvedTeam = team
+@@ -417,84 +405,21 @@ final class PipelineHandler: PipelineExecutionHandler,
+             } else {
+                 base = trimmed
+             }
+-            let sanitized = InfoPlistParser.sanitizeBundleID(base)
+-            verboseLog("[PipelineHandler] cleanInitialID: trimmed='\(trimmed)', base='\(base)', sanitized='\(sanitized)'")
+-            return sanitized
++            return InfoPlistParser.sanitizeBundleID(base)
+         }()
++        let initialText = (!isWildcardEnterprise && !teamID.isEmpty) ? "\(cleanInitialID).\(teamID)" : cleanInitialID
+ 
+-        let checkboxView = AppendTeamIDCheckboxView(isChecked: !isWildcardEnterprise, teamID: teamID)
+-        checkboxView.translatesAutoresizingMaskIntoConstraints = false
+-
+-        alert.addTextField { textField in
+-            let initialText = (!isWildcardEnterprise && !teamID.isEmpty) ? "\(cleanInitialID).\(teamID)" : cleanInitialID
+-            verboseLog("[PipelineHandler] resolveBundleIDOverride: setting textField.text='\(initialText)'")
+-            textField.text = initialText
+-            textField.autocapitalizationType = .none
+-            textField.autocorrectionType = .no
+-            textField.clearButtonMode = .whileEditing
+-            checkboxView.attach(to: textField, teamID: teamID)
+-        }
+-        
+-        alert.addTextField { textField in
+-            textField.isUserInteractionEnabled = false
+-        }
+-        
+-        _ = alert.view
+-        if let tf1 = alert.textFields?.first, let tf1View = tf1.superview {
+-            tf1View.layer.cornerRadius = 20
+-            tf1View.layer.cornerCurve = .continuous
+-            tf1View.layer.maskedCorners = [
+-                .layerMinXMinYCorner,
+-                .layerMaxXMinYCorner,
+-                .layerMinXMaxYCorner,
+-                .layerMaxXMaxYCorner
+-            ]
+-            tf1View.layer.masksToBounds = true
+-            tf1View.clipsToBounds = true
+-            
+-            // Clear outer table grouping container so it doesn't draw flat bottom edges
+-            tf1View.superview?.backgroundColor = .clear
+-            tf1View.superview?.layer.borderWidth = 0
+-            tf1View.superview?.layer.borderColor = UIColor.clear.cgColor
+-        }
+-        
+-        if (alert.textFields?.count ?? 0) >= 2,
+-           let tf1 = alert.textFields?.first,
+-           let tf2 = alert.textFields?[1],
+-           let container = tf2.superview {
+-            tf2.isHidden = true
+-            container.backgroundColor = .clear
+-            container.layer.borderWidth = 0
+-            container.layer.borderColor = UIColor.clear.cgColor
+-            
+-            for subview in container.subviews where subview !== checkboxView && subview !== tf2 {
+-                subview.isHidden = true
+-                subview.alpha = 0
+-            }
+-            
+-            container.addSubview(checkboxView)
+-            NSLayoutConstraint.activate([
+-                checkboxView.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 16),
+-                checkboxView.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -16),
+-                checkboxView.centerYAnchor.constraint(equalTo: container.centerYAnchor)
+-            ])
+-        }
+-        
+         return await withCheckedContinuation { continuation in
+-            let okAction = UIAlertAction(title: NSLocalizedString("Confirm", comment: ""), style: .default) { _ in
+-                let baseID = checkboxView.cleanBaseID()
+-                let customID = InfoPlistParser.sanitizeBundleID(!baseID.isEmpty ? baseID : cleanInitialID)
+-                let appendTeamID = checkboxView.isChecked
+-                debugLog("[PipelineHandler] resolveBundleIDOverride confirmed: baseID='\(baseID)', customID='\(customID)', appendTeamID=\(appendTeamID)")
+-                continuation.resume(returning: (customID, appendTeamID))
+-            }
+-            
+-            let cancelAction = UIAlertAction(title: NSLocalizedString("Cancel", comment: ""), style: .cancel) { _ in
+-                continuation.resume(returning: nil)
++            let alertVC = AppIDCustomizationAlertViewController(
++                initialText: initialText,
++                fallbackBaseID: cleanInitialID,
++                teamID: teamID,
++                initialAppendTeamID: !isWildcardEnterprise
++            )
++            alertVC.onComplete = { result in
++                continuation.resume(returning: result)
+             }
+-            alert.addAction(cancelAction)
+-            alert.addAction(okAction)
+-            presenter.present(alert, animated: true)
++            presenter.present(alertVC, animated: true)
+         }
+     }
+ 
+diff --git a/SideStore/Views/Components/AppIDCustomizationAlertViewController.swift b/SideStore/Views/Components/AppIDCustomizationAlertViewController.swift
+new file mode 100644
+index 0000000..f9b1c79
+--- /dev/null
++++ b/SideStore/Views/Components/AppIDCustomizationAlertViewController.swift
+@@ -0,0 +1,231 @@
++//
++//  AppIDCustomizationAlertViewController.swift
++//  SideStore
++//
++//  Liquid Glass replacement for the AppID customization UIAlertController.
++//  The old implementation performed surgery on UIAlertController's private
++//  view hierarchy (hiding a second text field, restyling its containers),
++//  which caused asymmetric input margins and a stray separator line.
++//  This view controller draws the whole dialog itself: symmetric 16pt
++//  margins everywhere, no leftover separators.
++//
++
++@preconcurrency import UIKit
++import Foundation
++import SideSign
++
++/// Alert-style dialog that lets the user customize the App ID (bundle ID)
++/// and choose whether the Team ID suffix is appended.
++final class AppIDCustomizationAlertViewController: UIViewController {
++
++    /// Called with the confirmed result, or `nil` when cancelled.
++    var onComplete: (((customID: String, appendTeamID: Bool)?) -> Void)?
++
++    private let initialText: String
++    private let fallbackBaseID: String
++    private let teamID: String
++
++    private let checkboxView: AppendTeamIDCheckboxView
++    private let textField = UITextField()
++    private let cardEffectView = UIVisualEffectView()
++    private var cardCenterYConstraint: NSLayoutConstraint?
++
++    init(initialText: String, fallbackBaseID: String, teamID: String, initialAppendTeamID: Bool = true) {
++        self.initialText = initialText
++        self.fallbackBaseID = fallbackBaseID
++        self.teamID = teamID
++        // Wildcard enterprise profiles must not append the Team ID by
++        // default; the caller passes initialAppendTeamID accordingly.
++        self.checkboxView = AppendTeamIDCheckboxView(isChecked: initialAppendTeamID, teamID: teamID)
++        super.init(nibName: nil, bundle: nil)
++        modalPresentationStyle = .overFullScreen
++        modalTransitionStyle = .crossDissolve
++    }
++
++    required init?(coder: NSCoder) {
++        fatalError("init(coder:) has not been implemented")
++    }
++
++    override func viewDidLoad() {
++        super.viewDidLoad()
++        view.backgroundColor = UIColor.black.withAlphaComponent(0.35)
++        setupCard()
++        setupContent()
++        observeKeyboard()
++    }
++
++    deinit {
++        NotificationCenter.default.removeObserver(self)
++    }
++
++    override func viewWillAppear(_ animated: Bool) {
++        super.viewWillAppear(animated)
++        cardEffectView.transform = CGAffineTransform(scaleX: 1.04, y: 1.04)
++        cardEffectView.alpha = 0
++    }
++
++    override func viewDidAppear(_ animated: Bool) {
++        super.viewDidAppear(animated)
++        UIView.animate(withDuration: 0.25, delay: 0, options: .curveEaseOut) {
++            self.cardEffectView.transform = .identity
++            self.cardEffectView.alpha = 1
++        } completion: { _ in
++            self.textField.becomeFirstResponder()
++        }
++    }
++
++    // MARK: - Setup
++
++    private func setupCard() {
++        if #available(iOS 26.0, tvOS 26.0, *) {
++            let glass = UIGlassEffect()
++            glass.isInteractive = true
++            cardEffectView.effect = glass
++        } else {
++            cardEffectView.effect = UIBlurEffect(style: .systemMaterial)
++        }
++        cardEffectView.layer.cornerRadius = 28
++        cardEffectView.layer.cornerCurve = .continuous
++        cardEffectView.clipsToBounds = true
++        cardEffectView.translatesAutoresizingMaskIntoConstraints = false
++        view.addSubview(cardEffectView)
++
++        let widthConstraint = cardEffectView.widthAnchor.constraint(equalToConstant: 300)
++        widthConstraint.priority = .defaultHigh
++        // Centering is only defaultHigh priority: the keyboard-avoidance
++        // shift moves this constraint's constant, and on short screens the
++        // top guard below must be able to win over exact centering.
++        let centerYConstraint = cardEffectView.centerYAnchor.constraint(equalTo: view.centerYAnchor)
++        centerYConstraint.priority = .defaultHigh
++        cardCenterYConstraint = centerYConstraint
++        NSLayoutConstraint.activate([
++            cardEffectView.centerXAnchor.constraint(equalTo: view.centerXAnchor),
++            centerYConstraint,
++            widthConstraint,
++            cardEffectView.topAnchor.constraint(greaterThanOrEqualTo: view.safeAreaLayoutGuide.topAnchor, constant: 12),
++            cardEffectView.leadingAnchor.constraint(greaterThanOrEqualTo: view.leadingAnchor, constant: 32),
++            cardEffectView.trailingAnchor.constraint(lessThanOrEqualTo: view.trailingAnchor, constant: -32),
++        ])
++    }
++
++    private func setupContent() {
++        let stack = UIStackView()
++        stack.axis = .vertical
++        stack.spacing = 12
++        stack.translatesAutoresizingMaskIntoConstraints = false
++        cardEffectView.contentView.addSubview(stack)
++        NSLayoutConstraint.activate([
++            stack.topAnchor.constraint(equalTo: cardEffectView.contentView.topAnchor, constant: 20),
++            stack.leadingAnchor.constraint(equalTo: cardEffectView.contentView.leadingAnchor, constant: 16),
++            stack.trailingAnchor.constraint(equalTo: cardEffectView.contentView.trailingAnchor, constant: -16),
++            stack.bottomAnchor.constraint(equalTo: cardEffectView.contentView.bottomAnchor, constant: -16),
++        ])
++
++        let titleLabel = UILabel()
++        titleLabel.text = NSLocalizedString("AppID Customization", comment: "")
++        titleLabel.font = .systemFont(ofSize: 17, weight: .semibold)
++        titleLabel.textColor = .label
++        titleLabel.textAlignment = .center
++        titleLabel.numberOfLines = 0
++        stack.addArrangedSubview(titleLabel)
++
++        let messageLabel = UILabel()
++        messageLabel.text = NSLocalizedString("Customize the AppID if required and press 'Confirm' to proceed.", comment: "")
++        messageLabel.font = .systemFont(ofSize: 13, weight: .regular)
++        messageLabel.textColor = .secondaryLabel
++        messageLabel.textAlignment = .center
++        messageLabel.numberOfLines = 0
++        stack.addArrangedSubview(messageLabel)
++
++        textField.text = initialText
++        textField.autocapitalizationType = .none
++        textField.autocorrectionType = .no
++        textField.clearButtonMode = .whileEditing
++        textField.font = .systemFont(ofSize: 15, weight: .regular)
++        textField.textColor = .label
++        textField.backgroundColor = .tertiarySystemFill
++        textField.layer.cornerRadius = 14
++        textField.layer.cornerCurve = .continuous
++        let leftPad = UIView(frame: CGRect(x: 0, y: 0, width: 12, height: 1))
++        textField.leftView = leftPad
++        textField.leftViewMode = .always
++        let rightPad = UIView(frame: CGRect(x: 0, y: 0, width: 12, height: 1))
++        textField.rightView = rightPad
++        textField.rightViewMode = .always
++        textField.translatesAutoresizingMaskIntoConstraints = false
++        textField.heightAnchor.constraint(equalToConstant: 46).isActive = true
++        stack.addArrangedSubview(textField)
++        checkboxView.attach(to: textField, teamID: teamID)
++
++        checkboxView.translatesAutoresizingMaskIntoConstraints = false
++        checkboxView.heightAnchor.constraint(equalToConstant: 40).isActive = true
++        stack.addArrangedSubview(checkboxView)
++
++        let buttonStack = UIStackView()
++        buttonStack.axis = .horizontal
++        buttonStack.spacing = 12
++        buttonStack.distribution = .fillEqually
++        buttonStack.translatesAutoresizingMaskIntoConstraints = false
++        buttonStack.heightAnchor.constraint(equalToConstant: 48).isActive = true
++
++        var cancelConfig = UIButton.Configuration.tinted()
++        cancelConfig.title = NSLocalizedString("Cancel", comment: "")
++        cancelConfig.cornerStyle = .large
++        let cancelButton = UIButton(configuration: cancelConfig)
++        cancelButton.addTarget(self, action: #selector(didTapCancel), for: .touchUpInside)
++        buttonStack.addArrangedSubview(cancelButton)
++
++        var confirmConfig = UIButton.Configuration.filled()
++        confirmConfig.title = NSLocalizedString("Confirm", comment: "")
++        confirmConfig.cornerStyle = .large
++        let confirmButton = UIButton(configuration: confirmConfig)
++        confirmButton.addTarget(self, action: #selector(didTapConfirm), for: .touchUpInside)
++        buttonStack.addArrangedSubview(confirmButton)
++
++        stack.addArrangedSubview(buttonStack)
++    }
++
++    // MARK: - Keyboard avoidance
++
++    private func observeKeyboard() {
++        NotificationCenter.default.addObserver(self, selector: #selector(keyboardWillChangeFrame(_:)), name: UIResponder.keyboardWillChangeFrameNotification, object: nil)
++    }
++
++    @objc private func keyboardWillChangeFrame(_ notification: Notification) {
++        guard let userInfo = notification.userInfo,
++              let endFrameValue = userInfo[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue else { return }
++
++        // Keyboard frames arrive in window coordinates. The overlap is how
++        // much of this view the keyboard covers (0 when it hides). Shifting
++        // the card's center up by half the overlap re-centers the whole card
++        // — buttons included — in the region above the keyboard.
++        let keyboardFrame = view.convert(endFrameValue.cgRectValue, from: nil)
++        let overlap = max(0, view.bounds.maxY - keyboardFrame.minY)
++        cardCenterYConstraint?.constant = -overlap / 2
++
++        // Move with the keyboard's own timing so the card doesn't lag or lead it.
++        let duration = (userInfo[UIResponder.keyboardAnimationDurationUserInfoKey] as? NSNumber)?.doubleValue ?? 0.25
++        let curve = (userInfo[UIResponder.keyboardAnimationCurveUserInfoKey] as? NSNumber)?.uintValue ?? 0
++        UIView.animate(withDuration: duration, delay: 0, options: UIView.AnimationOptions(rawValue: curve << 16)) {
++            self.view.layoutIfNeeded()
++        }
++    }
++
++    // MARK: - Actions
++
++    @objc private func didTapCancel() {
++        dismiss(animated: true) { [onComplete] in
++            onComplete?(nil)
++        }
++    }
++
++    @objc private func didTapConfirm() {
++        let baseID = checkboxView.cleanBaseID()
++        let customID = InfoPlistParser.sanitizeBundleID(!baseID.isEmpty ? baseID : fallbackBaseID)
++        let appendTeamID = checkboxView.isChecked
++        debugLog("[PipelineHandler] resolveBundleIDOverride confirmed: baseID='\(baseID)', customID='\(customID)', appendTeamID=\(appendTeamID)")
++        dismiss(animated: true) { [onComplete] in
++            onComplete?((customID, appendTeamID))
++        }
++    }
++}
+diff --git a/SideStore/Views/Components/CompositeImportPickerViewController.swift b/SideStore/Views/Components/CompositeImportPickerViewController.swift
+new file mode 100644
+index 0000000..c03a543
+--- /dev/null
++++ b/SideStore/Views/Components/CompositeImportPickerViewController.swift
+@@ -0,0 +1,271 @@
++//
++//  CompositeImportPickerViewController.swift
++//  SideStore
++//
++//  Liquid Glass multi-select dialog shown when an imported pairing file is a
++//  composite (dual-protocol) record, e.g. exported by iLoader. Lets the user
++//  choose which protocol records to import instead of silently picking one.
++//  Visual language mirrors AppIDCustomizationAlertViewController.
++//
++
++import UIKit
++import Foundation
++import MinimuxerCommon
++
++/// Multi-select dialog for composite pairing files. Both rows start selected.
++final class CompositeImportPickerViewController: UIViewController {
++
++    /// Called with the selected protocols after the dialog dismisses.
++    var onConfirm: (([PairingProtocol]) -> Void)?
++    /// Called after the dialog dismisses without importing.
++    var onCancel: (() -> Void)?
++
++    private let modes: [PairingProtocol]
++    private var selected: Set<PairingProtocol>
++
++    private let cardEffectView = UIVisualEffectView()
++    private var checkmarkViews: [PairingProtocol: UIImageView] = [:]
++    private var importButton: UIButton!
++
++    init(modes: [PairingProtocol]) {
++        self.modes = modes
++        self.selected = Set(modes)
++        super.init(nibName: nil, bundle: nil)
++        modalPresentationStyle = .overFullScreen
++        modalTransitionStyle = .crossDissolve
++    }
++
++    required init?(coder: NSCoder) {
++        fatalError("init(coder:) has not been implemented")
++    }
++
++    override func viewDidLoad() {
++        super.viewDidLoad()
++        view.backgroundColor = UIColor.black.withAlphaComponent(0.35)
++        setupCard()
++        setupContent()
++    }
++
++    override func viewWillAppear(_ animated: Bool) {
++        super.viewWillAppear(animated)
++        cardEffectView.transform = CGAffineTransform(scaleX: 1.04, y: 1.04)
++        cardEffectView.alpha = 0
++    }
++
++    override func viewDidAppear(_ animated: Bool) {
++        super.viewDidAppear(animated)
++        UIView.animate(withDuration: 0.25, delay: 0, options: .curveEaseOut) {
++            self.cardEffectView.transform = .identity
++            self.cardEffectView.alpha = 1
++        }
++    }
++
++    // MARK: - Setup
++
++    private func setupCard() {
++        if #available(iOS 26.0, tvOS 26.0, *) {
++            let glass = UIGlassEffect()
++            glass.isInteractive = true
++            cardEffectView.effect = glass
++        } else {
++            cardEffectView.effect = UIBlurEffect(style: .systemMaterial)
++        }
++        cardEffectView.layer.cornerRadius = 28
++        cardEffectView.layer.cornerCurve = .continuous
++        cardEffectView.clipsToBounds = true
++        cardEffectView.translatesAutoresizingMaskIntoConstraints = false
++        view.addSubview(cardEffectView)
++
++        let widthConstraint = cardEffectView.widthAnchor.constraint(equalToConstant: 300)
++        widthConstraint.priority = .defaultHigh
++        NSLayoutConstraint.activate([
++            cardEffectView.centerXAnchor.constraint(equalTo: view.centerXAnchor),
++            cardEffectView.centerYAnchor.constraint(equalTo: view.centerYAnchor),
++            widthConstraint,
++            cardEffectView.leadingAnchor.constraint(greaterThanOrEqualTo: view.leadingAnchor, constant: 32),
++            cardEffectView.trailingAnchor.constraint(lessThanOrEqualTo: view.trailingAnchor, constant: -32),
++        ])
++    }
++
++    private func setupContent() {
++        let stack = UIStackView()
++        stack.axis = .vertical
++        stack.spacing = 12
++        stack.translatesAutoresizingMaskIntoConstraints = false
++        cardEffectView.contentView.addSubview(stack)
++        NSLayoutConstraint.activate([
++            stack.topAnchor.constraint(equalTo: cardEffectView.contentView.topAnchor, constant: 20),
++            stack.leadingAnchor.constraint(equalTo: cardEffectView.contentView.leadingAnchor, constant: 16),
++            stack.trailingAnchor.constraint(equalTo: cardEffectView.contentView.trailingAnchor, constant: -16),
++            stack.bottomAnchor.constraint(equalTo: cardEffectView.contentView.bottomAnchor, constant: -16),
++        ])
++
++        let titleLabel = UILabel()
++        titleLabel.text = NSLocalizedString("Select Protocols to Import", comment: "")
++        titleLabel.font = .systemFont(ofSize: 17, weight: .semibold)
++        titleLabel.textColor = .label
++        titleLabel.textAlignment = .center
++        titleLabel.numberOfLines = 0
++        stack.addArrangedSubview(titleLabel)
++
++        let messageLabel = UILabel()
++        messageLabel.text = NSLocalizedString(
++            "This pairing file contains both Lockdown and Remote Pairing records. Choose which ones to import.",
++            comment: ""
++        )
++        messageLabel.font = .systemFont(ofSize: 13, weight: .regular)
++        messageLabel.textColor = .secondaryLabel
++        messageLabel.textAlignment = .center
++        messageLabel.numberOfLines = 0
++        stack.addArrangedSubview(messageLabel)
++
++        let rowsStack = UIStackView()
++        rowsStack.axis = .vertical
++        rowsStack.spacing = 8
++        rowsStack.translatesAutoresizingMaskIntoConstraints = false
++        stack.addArrangedSubview(rowsStack)
++
++        for (index, mode) in modes.enumerated() {
++            let row = makeRowButton(for: mode, tag: index)
++            row.translatesAutoresizingMaskIntoConstraints = false
++            row.heightAnchor.constraint(equalToConstant: 56).isActive = true
++            rowsStack.addArrangedSubview(row)
++        }
++
++        let buttonStack = UIStackView()
++        buttonStack.axis = .horizontal
++        buttonStack.spacing = 12
++        buttonStack.distribution = .fillEqually
++        buttonStack.translatesAutoresizingMaskIntoConstraints = false
++        buttonStack.heightAnchor.constraint(equalToConstant: 48).isActive = true
++
++        var cancelConfig = UIButton.Configuration.tinted()
++        cancelConfig.title = NSLocalizedString("Cancel", comment: "")
++        cancelConfig.cornerStyle = .large
++        let cancelButton = UIButton(configuration: cancelConfig)
++        cancelButton.addTarget(self, action: #selector(didTapCancel), for: .touchUpInside)
++        buttonStack.addArrangedSubview(cancelButton)
++
++        var importConfig = UIButton.Configuration.filled()
++        importConfig.title = NSLocalizedString("Import Selected", comment: "")
++        importConfig.cornerStyle = .large
++        importButton = UIButton(configuration: importConfig)
++        importButton.addTarget(self, action: #selector(didTapImport), for: .touchUpInside)
++        buttonStack.addArrangedSubview(importButton)
++
++        stack.addArrangedSubview(buttonStack)
++        updateSelectionUI()
++    }
++
++    private func makeRowButton(for mode: PairingProtocol, tag: Int) -> UIButton {
++        let button = UIButton(type: .custom)
++        button.tag = tag
++        button.backgroundColor = .tertiarySystemFill
++        button.layer.cornerRadius = 14
++        button.layer.cornerCurve = .continuous
++        button.addTarget(self, action: #selector(didTapRow(_:)), for: .touchUpInside)
++
++        let rowStack = UIStackView()
++        rowStack.axis = .horizontal
++        rowStack.spacing = 12
++        rowStack.alignment = .center
++        rowStack.isUserInteractionEnabled = false
++        rowStack.translatesAutoresizingMaskIntoConstraints = false
++        button.addSubview(rowStack)
++        NSLayoutConstraint.activate([
++            rowStack.leadingAnchor.constraint(equalTo: button.leadingAnchor, constant: 14),
++            rowStack.trailingAnchor.constraint(equalTo: button.trailingAnchor, constant: -14),
++            rowStack.topAnchor.constraint(equalTo: button.topAnchor, constant: 8),
++            rowStack.bottomAnchor.constraint(equalTo: button.bottomAnchor, constant: -8),
++        ])
++
++        let (iconName, iconTint) = icon(for: mode)
++        let iconView = UIImageView(image: UIImage(systemName: iconName))
++        iconView.tintColor = iconTint
++        iconView.contentMode = .scaleAspectFit
++        iconView.translatesAutoresizingMaskIntoConstraints = false
++        iconView.widthAnchor.constraint(equalToConstant: 28).isActive = true
++        iconView.heightAnchor.constraint(equalToConstant: 28).isActive = true
++        rowStack.addArrangedSubview(iconView)
++
++        let titleLabel = UILabel()
++        titleLabel.text = title(for: mode)
++        titleLabel.font = .systemFont(ofSize: 15, weight: .medium)
++        titleLabel.textColor = .label
++        rowStack.addArrangedSubview(titleLabel)
++
++        let checkmark = UIImageView()
++        checkmark.contentMode = .scaleAspectFit
++        checkmark.tintColor = .systemBlue
++        checkmark.translatesAutoresizingMaskIntoConstraints = false
++        checkmark.widthAnchor.constraint(equalToConstant: 22).isActive = true
++        checkmark.heightAnchor.constraint(equalToConstant: 22).isActive = true
++        rowStack.addArrangedSubview(checkmark)
++        checkmarkViews[mode] = checkmark
++
++        return button
++    }
++
++    // MARK: - Helpers
++
++    private func icon(for mode: PairingProtocol) -> (String, UIColor) {
++        switch mode {
++        case .rppairing:
++            return ("bolt.horizontal.circle.fill", .cyan)
++        case .lockdown:
++            return ("lock.shield.fill", .green)
++        case .unknown:
++            return ("questionmark.circle.fill", .gray)
++        }
++    }
++
++    private func title(for mode: PairingProtocol) -> String {
++        switch mode {
++        case .rppairing:
++            return NSLocalizedString("Remote Pairing File", comment: "")
++        case .lockdown:
++            return NSLocalizedString("Lockdown Pairing File", comment: "")
++        case .unknown:
++            return mode.rawValue
++        }
++    }
++
++    private func updateSelectionUI() {
++        for mode in modes {
++            let isSelected = selected.contains(mode)
++            checkmarkViews[mode]?.image = UIImage(
++                systemName: isSelected ? "checkmark.circle.fill" : "circle"
++            )
++            checkmarkViews[mode]?.tintColor = isSelected ? .systemBlue : .tertiaryLabel
++        }
++        let canImport = !selected.isEmpty
++        importButton.isEnabled = canImport
++        importButton.alpha = canImport ? 1.0 : 0.5
++    }
++
++    // MARK: - Actions
++
++    @objc private func didTapRow(_ sender: UIButton) {
++        let mode = modes[sender.tag]
++        if selected.contains(mode) {
++            selected.remove(mode)
++        } else {
++            selected.insert(mode)
++        }
++        updateSelectionUI()
++    }
++
++    @objc private func didTapCancel() {
++        dismiss(animated: true) { [onCancel] in
++            onCancel?()
++        }
++    }
++
++    @objc private func didTapImport() {
++        let ordered = modes.filter { selected.contains($0) }
++        debugLog("[PairingFile] Composite import confirmed: \(ordered.map(\.rawValue))")
++        dismiss(animated: true) { [onConfirm] in
++            onConfirm?(ordered)
++        }
++    }
++}
+diff --git a/SideStore/Views/Settings/Advanced/PairingFile/PairingFileManagementView.swift b/SideStore/Views/Settings/Advanced/PairingFile/PairingFileManagementView.swift
+index 1af0c4c..f55b2fe 100644
+--- a/SideStore/Views/Settings/Advanced/PairingFile/PairingFileManagementView.swift
++++ b/SideStore/Views/Settings/Advanced/PairingFile/PairingFileManagementView.swift
+@@ -10,27 +10,25 @@ import SwiftUI
+ import UniformTypeIdentifiers
+ import MinimuxerCommon
+ 
+-private extension Color {
+-    static let settingsRowBackground = Color.white.opacity(0.15)
+-    static let settingsDivider = Color.white.opacity(0.15)
+-}
+-
+ struct PairingFileManagementView: View {
+     @StateObject private var viewModel = PairingFileManagementViewModel()
+ 
+     var body: some View {
+-        ScrollView {
+-            VStack(alignment: .leading, spacing: 24) {
+-                activeProtocolSection
+-                pairingFilesSection
+-                pairingMethodsSection
+-                managementSection
++        List {
++            activeProtocolSection
++
++            ForEach(Array(viewModel.supportedProtocols.enumerated()), id: \.element.rawValue) { index, proto in
++                pairingFileSection(for: proto, showHeader: index == 0)
+             }
+-            .padding(.horizontal, 16)
+-            .padding(.top, 16)
+-            .padding(.bottom, 32)
++
++            pairingMethodsSection
++            managementSection
+         }
+-        .background(Color(uiColor: .settingsBackground).ignoresSafeArea())
++        #if !os(tvOS)
++        .listStyle(InsetGroupedListStyle())
++        #else
++        .listStyle(GroupedListStyle())
++        #endif
+         .navigationTitle("Pairing File Management")
+         #if !os(tvOS)
+         .navigationBarTitleDisplayMode(.inline)
+@@ -93,95 +91,49 @@ struct PairingFileManagementView: View {
+     }
+ 
+     private var activeProtocolSection: some View {
+-        VStack(alignment: .leading, spacing: 8) {
+-            Text("ACTIVE PROTOCOL")
+-                .font(.system(size: 13, weight: .semibold))
+-                .foregroundColor(Color.white.opacity(0.6))
+-                .padding(.horizontal, 4)
+-
+-            VStack(spacing: 0) {
+-                HStack {
+-                    Text("Active Protocol")
+-                        .font(.system(size: 16))
+-                        .foregroundColor(.white)
+-
+-                    Spacer()
+-
+-                    HStack(spacing: 6) {
+-                        Circle()
+-                            .fill(ledColor(for: viewModel.activeProtocol))
+-                            .frame(width: 7, height: 7)
+-                            .shadow(color: ledColor(for: viewModel.activeProtocol).opacity(0.8), radius: 3)
+-
+-                        Text(activeProtocolTagText(for: viewModel.activeProtocol))
+-                            .font(.system(size: 13, weight: .semibold, design: .monospaced))
+-                            .foregroundColor(.white)
+-                    }
+-                    .padding(.horizontal, 10)
+-                    .padding(.vertical, 5)
+-                    .background(Capsule().fill(Color.white.opacity(0.12)))
++        Section(header: Text("ACTIVE PROTOCOL")) {
++            HStack {
++                Text("Active Protocol")
++                Spacer()
++                HStack(spacing: 6) {
++                    Circle()
++                        .fill(ledColor(for: viewModel.activeProtocol))
++                        .frame(width: 7, height: 7)
++                    Text(activeProtocolTagText(for: viewModel.activeProtocol))
++                        .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                 }
+-                .padding(.horizontal, 16)
+-                .frame(height: 50)
+-
+-                Divider()
+-                    .background(Color.settingsDivider)
+-                    .padding(.horizontal, 16)
+-
+-                HStack {
+-                    Text("Preferred Protocol")
+-                        .font(.system(size: 16))
+-                        .foregroundColor(.white)
+-
+-                    Spacer()
+-
+-                    HStack(spacing: 6) {
+-                        Circle()
+-                            .fill(viewModel.preferredProtocol != nil ? ledColor(for: viewModel.preferredProtocol!) : Color.gray)
+-                            .frame(width: 7, height: 7)
+-                            .shadow(color: (viewModel.preferredProtocol != nil ? ledColor(for: viewModel.preferredProtocol!) : Color.gray).opacity(0.8), radius: 3)
++                .padding(.horizontal, 10)
++                .padding(.vertical, 5)
++                .background(Capsule().fill(Color.primary.opacity(0.12)))
++            }
+ 
+-                        Text(viewModel.preferredProtocol != nil ? activeProtocolTagText(for: viewModel.preferredProtocol!) : "None")
+-                            .font(.system(size: 13, weight: .semibold, design: .monospaced))
+-                            .foregroundColor(.white)
+-                    }
+-                    .padding(.horizontal, 10)
+-                    .padding(.vertical, 5)
+-                    .background(Capsule().fill(Color.white.opacity(0.12)))
+-                }
+-                .padding(.horizontal, 16)
+-                .frame(height: 50)
+-                .contextMenu {
+-                    if viewModel.preferredProtocol != nil {
+-                        SwiftUI.Button(role: .destructive) {
+-                            viewModel.clearPreferred()
+-                        } label: {
+-                            Label("Clear Preferred Protocol", systemImage: "star.slash")
+-                        }
+-                    }
++            HStack {
++                Text("Preferred Protocol")
++                Spacer()
++                HStack(spacing: 6) {
++                    Circle()
++                        .fill(viewModel.preferredProtocol != nil ? ledColor(for: viewModel.preferredProtocol!) : Color.gray)
++                        .frame(width: 7, height: 7)
++                    Text(viewModel.preferredProtocol != nil ? activeProtocolTagText(for: viewModel.preferredProtocol!) : "None")
++                        .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                 }
++                .padding(.horizontal, 10)
++                .padding(.vertical, 5)
++                .background(Capsule().fill(Color.primary.opacity(0.12)))
+             }
+-            .background(Color.settingsRowBackground)
+-            .cornerRadius(14)
+-        }
+-    }
+-
+-    private var pairingFilesSection: some View {
+-        VStack(alignment: .leading, spacing: 8) {
+-            Text("PAIRING FILES")
+-                .font(.system(size: 13, weight: .semibold))
+-                .foregroundColor(Color.white.opacity(0.6))
+-                .padding(.horizontal, 4)
+-
+-            VStack(spacing: 12) {
+-                ForEach(viewModel.supportedProtocols, id: \.rawValue) { proto in
+-                    pairingFileCard(for: proto)
++            .contextMenu {
++                if viewModel.preferredProtocol != nil {
++                    SwiftUI.Button(role: .destructive) {
++                        viewModel.clearPreferred()
++                    } label: {
++                        Label("Clear Preferred Protocol", systemImage: "star.slash")
++                    }
+                 }
+             }
+         }
+     }
+ 
+-    private func pairingFileCard(for proto: PairingProtocol) -> some View {
++    private func pairingFileSection(for proto: PairingProtocol, showHeader: Bool) -> some View {
+         let fileURL = PairingFileManager.shared.pairingFileURL(for: proto)
+         let metadata = PairingFileManager.shared.metadata(for: proto)
+         let isInstalled = metadata.exists
+@@ -192,14 +144,22 @@ struct PairingFileManagementView: View {
+         let lockdown = parsed as? LockdownPairingFile
+         let isValid = parsed != nil
+ 
+-        let fileSize = metadata.size
+-        let creationDate = metadata.creationDate
+-        let modDate = metadata.modificationDate
+-
+-        return VStack(alignment: .leading, spacing: 0) {
++        return Section {
+             if isInstalled {
+                 NavigationLink(destination: PairingFileDetailView(mode: proto)) {
+-                    installedCardHeader(for: proto, isValid: isValid)
++                    HStack(spacing: 12) {
++                        Image(systemName: proto == .rppairing ? "bolt.horizontal.circle.fill" : "lock.shield.fill")
++                            .font(.system(size: 22))
++                            .foregroundColor(proto == .rppairing ? .cyan : .green)
++
++                        Text(proto == .rppairing ? "Remote Pairing File" : "Lockdown Pairing File")
++                            .font(.headline)
++
++                        Spacer()
++
++                        statusBadge(text: isValid ? "Configured" : "Invalid", color: isValid ? .green : .orange)
++                    }
++                    .padding(.vertical, 4)
+                 }
+                 .contextMenu {
+                     if isValid {
+@@ -248,60 +208,61 @@ struct PairingFileManagementView: View {
+                     }
+                 }
+ 
+-                divider
++                infoRow(label: "File Name", value: fileURL.lastPathComponent, isMonospaced: true)
+ 
+-                VStack(spacing: 0) {
+-                    infoRow(label: "File Name", value: fileURL.lastPathComponent, isMonospaced: true)
+-                    divider
+-                    if proto == viewModel.activeProtocol || proto == viewModel.preferredProtocol {
+-                        protocolStatusRow(for: proto)
+-                        divider
++                if proto == viewModel.activeProtocol || proto == viewModel.preferredProtocol {
++                    protocolStatusRow(for: proto)
++                }
++
++                if proto == .rppairing {
++                    if let id = remoteRP?.identifier, !id.isEmpty {
++                        identifierRow(label: "Identifier", value: id, fieldKey: "rp_identifier")
+                     }
+-                    if proto == .rppairing {
+-                        if let id = remoteRP?.identifier, !id.isEmpty {
+-                            identifierRow(label: "Identifier", value: id, fieldKey: "rp_identifier")
+-                            divider
+-                        }
+-                        infoRow(label: "Key Material", value: (remoteRP?.publicKey != nil && remoteRP?.privateKey != nil) ? "Public & Private Keys OK" : "Incomplete Keys")
+-                        divider
+-                    } else {
+-                        if let sysBUID = lockdown?.systemBUID, !sysBUID.isEmpty {
+-                            identifierRow(label: "SystemBUID", value: sysBUID, fieldKey: "lockdown_sysbuid")
+-                            divider
+-                        }
+-                        if let hostID = lockdown?.hostID, !hostID.isEmpty {
+-                            identifierRow(label: "HostID", value: hostID, fieldKey: "lockdown_hostid")
+-                            divider
+-                        }
+-                        if let udid = lockdown?.udid, !udid.isEmpty {
+-                            identifierRow(label: "Hardware UDID", value: udid, fieldKey: "lockdown_udid")
+-                            divider
+-                        }
+-                        if let wifi = lockdown?.wifiMACAddress, !wifi.isEmpty {
+-                            identifierRow(label: "WiFi MAC", value: wifi, fieldKey: "lockdown_wifi")
+-                            divider
+-                        }
++                    infoRow(label: "Key Material", value: (remoteRP?.publicKey != nil && remoteRP?.privateKey != nil) ? "Public & Private Keys OK" : "Incomplete Keys")
++                } else {
++                    if let sysBUID = lockdown?.systemBUID, !sysBUID.isEmpty {
++                        identifierRow(label: "SystemBUID", value: sysBUID, fieldKey: "lockdown_sysbuid")
+                     }
+-
+-                    infoRow(label: "File Size", value: ByteCountFormatter.string(fromByteCount: fileSize, countStyle: .file))
+-                    if let created = creationDate {
+-                        divider
+-                        infoRow(label: "Date Created", value: formatDate(created))
++                    if let hostID = lockdown?.hostID, !hostID.isEmpty {
++                        identifierRow(label: "HostID", value: hostID, fieldKey: "lockdown_hostid")
++                    }
++                    if let udid = lockdown?.udid, !udid.isEmpty {
++                        identifierRow(label: "Hardware UDID", value: udid, fieldKey: "lockdown_udid")
+                     }
+-                    if let mod = modDate {
+-                        divider
+-                        infoRow(label: "Date Modified", value: formatDate(mod))
++                    if let wifi = lockdown?.wifiMACAddress, !wifi.isEmpty {
++                        identifierRow(label: "WiFi MAC", value: wifi, fieldKey: "lockdown_wifi")
+                     }
+                 }
++
++                infoRow(label: "File Size", value: ByteCountFormatter.string(fromByteCount: metadata.size, countStyle: .file))
++                if let created = metadata.creationDate {
++                    infoRow(label: "Date Created", value: formatDate(created))
++                }
++                if let mod = metadata.modificationDate {
++                    infoRow(label: "Date Modified", value: formatDate(mod))
++                }
+             } else {
+                 SwiftUI.Button {
+                     viewModel.promptImport(for: proto)
+                 } label: {
+-                    VStack(spacing: 0) {
+-                        missingCardHeader(for: proto)
+-                        divider
+-                        infoRow(label: "File Name", value: fileURL.lastPathComponent, isMonospaced: true)
++                    HStack(spacing: 12) {
++                        Image(systemName: proto == .rppairing ? "bolt.horizontal.circle" : "lock.shield")
++                            .font(.system(size: 22))
++                            .foregroundColor(.secondary)
++
++                        Text(proto == .rppairing ? "Remote Pairing File" : "Lockdown Pairing File")
++                            .font(.headline)
++                            .foregroundColor(.primary)
++
++                        Spacer()
++
++                        statusBadge(text: "Missing", color: .red)
++
++                        Image(systemName: "square.and.arrow.down")
++                            .font(.system(size: 14, weight: .semibold))
++                            .foregroundColor(.accentColor)
+                     }
++                    .padding(.vertical, 4)
+                 }
+                 .buttonStyle(.plain)
+                 .contextMenu {
+@@ -311,79 +272,27 @@ struct PairingFileManagementView: View {
+                         Label("Import Pairing File", systemImage: "square.and.arrow.down")
+                     }
+                 }
+-            }
+-        }
+-        .background(Color.settingsRowBackground)
+-        .cornerRadius(14)
+-    }
+-
+-    private func installedCardHeader(for proto: PairingProtocol, isValid: Bool) -> some View {
+-        HStack(spacing: 12) {
+-            Image(systemName: proto == .rppairing ? "bolt.horizontal.circle.fill" : "lock.shield.fill")
+-                .font(.system(size: 22))
+-                .foregroundColor(proto == .rppairing ? .cyan : .green)
+-
+-            Text(proto == .rppairing ? "Remote Pairing File" : "Lockdown Pairing File")
+-                .font(.system(size: 16, weight: .bold))
+-                .foregroundColor(.white)
+ 
+-            Spacer()
+-
+-            if isValid {
+-                Text("Configured")
+-                    .font(.system(size: 12, weight: .semibold))
+-                    .foregroundColor(.green)
+-                    .padding(.horizontal, 8)
+-                    .padding(.vertical, 3)
+-                    .background(Color.green.opacity(0.15))
+-                    .cornerRadius(6)
+-            } else {
+-                Text("Invalid")
+-                    .font(.system(size: 12, weight: .semibold))
+-                    .foregroundColor(.orange)
+-                    .padding(.horizontal, 8)
+-                    .padding(.vertical, 3)
+-                    .background(Color.orange.opacity(0.15))
+-                    .cornerRadius(6)
++                infoRow(label: "File Name", value: fileURL.lastPathComponent, isMonospaced: true)
++            }
++        } header: {
++            if showHeader {
++                Text("PAIRING FILES")
+             }
+-
+-            Image(systemName: "chevron.right")
+-                .font(.system(size: 13, weight: .semibold))
+-                .foregroundColor(Color.white.opacity(0.3))
+         }
+-        .padding(.horizontal, 16)
+-        .frame(height: 56)
+     }
+ 
+-    private func missingCardHeader(for proto: PairingProtocol) -> some View {
+-        HStack(spacing: 12) {
+-            Image(systemName: proto == .rppairing ? "bolt.horizontal.circle" : "lock.shield")
+-                .font(.system(size: 22))
+-                .foregroundColor(Color.white.opacity(0.3))
+-
+-            Text(proto == .rppairing ? "Remote Pairing File" : "Lockdown Pairing File")
+-                .font(.system(size: 16, weight: .bold))
+-                .foregroundColor(Color.white.opacity(0.8))
+-
+-            Spacer()
+-
+-            Text("Missing")
+-                .font(.system(size: 12, weight: .semibold))
+-                .foregroundColor(.red)
+-                .padding(.horizontal, 8)
+-                .padding(.vertical, 3)
+-                .background(Color.red.opacity(0.15))
+-                .cornerRadius(6)
+-
+-            Image(systemName: "square.and.arrow.down")
+-                .font(.system(size: 14, weight: .semibold))
+-                .foregroundColor(.accentColor)
+-        }
+-        .padding(.horizontal, 16)
+-        .frame(height: 56)
++    private func statusBadge(text: LocalizedStringKey, color: Color) -> some View {
++        Text(text)
++            .font(.system(size: 12, weight: .semibold))
++            .foregroundColor(color)
++            .padding(.horizontal, 8)
++            .padding(.vertical, 3)
++            .background(color.opacity(0.15))
++            .cornerRadius(6)
+     }
+ 
+-    private func identifierRow(label: String, value: String, fieldKey: String) -> some View {
++    private func identifierRow(label: LocalizedStringKey, value: String, fieldKey: String) -> some View {
+         let isRevealed = !viewModel.isGlobalHideActive || viewModel.revealedFieldKeys.contains(fieldKey)
+         let displayValue = isRevealed ? value : "••••••••••••••••"
+ 
+@@ -391,42 +300,35 @@ struct PairingFileManagementView: View {
+             viewModel.toggleReveal(for: fieldKey)
+         } label: {
+             HStack {
+-                Text(NSLocalizedString(label, comment: ""))
+-                    .font(.system(size: 14))
+-                    .foregroundColor(Color.white.opacity(0.6))
++                Text(label)
++                    .foregroundColor(.secondary)
+                 Spacer()
+                 Text(displayValue)
+                     .font(.system(size: 13, weight: .medium, design: isRevealed ? .monospaced : .default))
+-                    .foregroundColor(Color.white.opacity(0.9))
++                    .foregroundColor(.primary)
+             }
+-            .padding(.horizontal, 16)
+-            .frame(height: 40)
+         }
+         .buttonStyle(.plain)
+     }
+ 
+-    private func infoRow(label: String, value: String, isMonospaced: Bool = false) -> some View {
++    private func infoRow(label: LocalizedStringKey, value: String, isMonospaced: Bool = false) -> some View {
+         HStack {
+-            Text(NSLocalizedString(label, comment: ""))
+-                .font(.system(size: 14))
+-                .foregroundColor(Color.white.opacity(0.6))
++            Text(label)
++                .foregroundColor(.secondary)
+             Spacer()
+-            Text(NSLocalizedString(value, comment: ""))
++            Text(value)
+                 .font(.system(size: 13, weight: .medium, design: isMonospaced ? .monospaced : .default))
+-                .foregroundColor(Color.white.opacity(0.85))
++                .foregroundColor(.primary)
+                 .lineLimit(1)
+                 .minimumScaleFactor(0.8)
+         }
+-        .padding(.horizontal, 16)
+-        .frame(height: 40)
+     }
+ 
+     @ViewBuilder
+     private func protocolStatusRow(for proto: PairingProtocol) -> some View {
+         HStack {
+             Text("Status")
+-                .font(.system(size: 14))
+-                .foregroundColor(Color.white.opacity(0.6))
++                .foregroundColor(.secondary)
+ 
+             Spacer()
+ 
+@@ -436,15 +338,12 @@ struct PairingFileManagementView: View {
+                         Circle()
+                             .fill(ledColor(for: proto))
+                             .frame(width: 7, height: 7)
+-                            .shadow(color: ledColor(for: proto).opacity(0.8), radius: 3)
+-
+                         Text("Active")
+                             .font(.system(size: 13, weight: .semibold, design: .monospaced))
+-                            .foregroundColor(.white)
+                     }
+                     .padding(.horizontal, 10)
+                     .padding(.vertical, 5)
+-                    .background(Capsule().fill(Color.white.opacity(0.12)))
++                    .background(Capsule().fill(Color.primary.opacity(0.12)))
+                 }
+ 
+                 if proto == viewModel.preferredProtocol {
+@@ -452,94 +351,51 @@ struct PairingFileManagementView: View {
+                         Circle()
+                             .fill(Color.yellow)
+                             .frame(width: 7, height: 7)
+-                            .shadow(color: Color.yellow.opacity(0.8), radius: 3)
+-
+                         Text("Preferred")
+                             .font(.system(size: 13, weight: .semibold, design: .monospaced))
+-                            .foregroundColor(.white)
+                     }
+                     .padding(.horizontal, 10)
+                     .padding(.vertical, 5)
+-                    .background(Capsule().fill(Color.white.opacity(0.12)))
++                    .background(Capsule().fill(Color.primary.opacity(0.12)))
+                 }
+             }
+         }
+-        .padding(.horizontal, 16)
+-        .frame(height: 40)
+     }
+ 
+     private var pairingMethodsSection: some View {
+-        VStack(alignment: .leading, spacing: 8) {
+-            Text("PAIRING METHODS")
+-                .font(.system(size: 13, weight: .semibold))
+-                .foregroundColor(Color.white.opacity(0.6))
+-                .padding(.horizontal, 4)
+-
+-            VStack(spacing: 0) {
+-                NavigationLink(destination: WirelessPairView()) {
+-                    HStack(spacing: 12) {
+-                        Image(systemName: "antenna.radiowaves.left.and.right")
+-                            .font(.system(size: 18, weight: .semibold))
+-                            .foregroundColor(.white)
+-                        Text("Wireless Pairing")
+-                            .font(.system(size: 17, weight: .bold))
+-                            .foregroundColor(.white)
+-                        Spacer()
+-                        Image(systemName: "chevron.right")
+-                            .font(.system(size: 14, weight: .semibold))
+-                            .foregroundColor(Color.white.opacity(0.4))
+-                    }
+-                    .padding(.horizontal, 16)
+-                    .frame(height: 50)
++        Section(header: Text("PAIRING METHODS")) {
++            NavigationLink(destination: WirelessPairView()) {
++                HStack(spacing: 12) {
++                    Image(systemName: "antenna.radiowaves.left.and.right")
++                        .font(.system(size: 18, weight: .semibold))
++                    Text("Wireless Pairing")
++                        .font(.headline)
+                 }
++                .padding(.vertical, 4)
+             }
+-            .background(Color.settingsRowBackground)
+-            .cornerRadius(14)
+         }
+     }
+ 
+     private var managementSection: some View {
+-        VStack(alignment: .leading, spacing: 8) {
+-            Text("MANAGEMENT")
+-                .font(.system(size: 13, weight: .semibold))
+-                .foregroundColor(Color.white.opacity(0.6))
+-                .padding(.horizontal, 4)
+-
+-            VStack(spacing: 0) {
+-                SwiftUI.Button(action: {
+-                    viewModel.confirmReset()
+-                }) {
+-                    HStack(spacing: 12) {
+-                        Image(systemName: "arrow.counterclockwise.circle")
+-                            .font(.system(size: 18, weight: .semibold))
+-                            .foregroundColor(.red)
+-                        Text("Reset Pairing Files")
+-                            .font(.system(size: 17, weight: .bold))
+-                            .foregroundColor(.red)
+-                        Spacer()
+-                    }
+-                    .padding(.horizontal, 16)
+-                    .frame(height: 50)
++        Section(
++            header: Text("MANAGEMENT"),
++            footer: Text("Resetting pairing files removes stored Lockdown and Remote Pairing credentials. You will need to re-pair or re-import a pairing file and restart SideStore.")
++                .font(.footnote)
++        ) {
++            SwiftUI.Button(role: .destructive, action: {
++                viewModel.confirmReset()
++            }) {
++                HStack(spacing: 12) {
++                    Image(systemName: "arrow.counterclockwise.circle")
++                        .font(.system(size: 18, weight: .semibold))
++                    Text("Reset Pairing Files")
++                        .font(.headline)
+                 }
++                .padding(.vertical, 4)
+             }
+-            .background(Color.settingsRowBackground)
+-            .cornerRadius(14)
+-
+-            Text("Resetting pairing files removes stored Lockdown and Remote Pairing credentials. You will need to re-pair or re-import a pairing file and restart SideStore.")
+-                .font(.system(size: 12))
+-                .foregroundColor(Color.white.opacity(0.5))
+-                .padding(.horizontal, 4)
+-                .padding(.top, 4)
+         }
+     }
+ 
+-    private var divider: some View {
+-        Rectangle()
+-            .fill(Color.settingsDivider)
+-            .frame(height: 1)
+-            .padding(.leading, 16)
+-    }
+-
+     private func ledColor(for proto: PairingProtocol) -> Color {
+         switch proto {
+         case .lockdown:
+diff --git a/SideStore/Views/Settings/Advanced/PairingFile/PairingFileManagementViewModel.swift b/SideStore/Views/Settings/Advanced/PairingFile/PairingFileManagementViewModel.swift
+index c000671..8d0b4ff 100644
+--- a/SideStore/Views/Settings/Advanced/PairingFile/PairingFileManagementViewModel.swift
++++ b/SideStore/Views/Settings/Advanced/PairingFile/PairingFileManagementViewModel.swift
+@@ -78,7 +78,7 @@ public final class PairingFileManagementViewModel: ObservableObject {
+     public func handleImportResult(_ result: Result<URL, Error>) {
+         switch result {
+         case .success(let url):
+-            guard let (_, parsed) = try? PairingFileManager.shared.inspectPairingFile(from: url) else {
++            guard let (content, parsed) = try? PairingFileManager.shared.inspectPairingFile(from: url) else {
+                 do {
+                     try PairingFileManager.shared.importPairingFile(from: url, preferred: targetImportMode)
+                     targetImportMode = nil
+@@ -89,6 +89,14 @@ public final class PairingFileManagementViewModel: ObservableObject {
+                 return
+             }
+ 
++            // Composite (dual-protocol) file: let the user pick which
++            // protocols to import instead of silently choosing one.
++            let compositeModes = PairingFileManager.shared.compositeModes(in: content)
++            if compositeModes.count > 1 {
++                presentCompositeImportPicker(modes: compositeModes, content: content)
++                return
++            }
++
+             let savedPref = preferredProtocol ?? targetImportMode
+             if let saved = savedPref, parsed.mode != saved {
+                 presentProtocolMismatchAlert(saved: saved, provided: parsed.mode, url: url)
+@@ -128,6 +136,41 @@ public final class PairingFileManagementViewModel: ObservableObject {
+         }
+     }
+ 
++    public func cancelCompositeImport() {
++        targetImportMode = nil
++    }
++
++    @MainActor
++    public func presentCompositeImportPicker(modes: [PairingProtocol], content: String) {
++        guard let topVC = UIApplication.shared.topViewController() else {
++            // Fallback: import everything if we cannot ask.
++            confirmCompositeImport(content: content, modes: modes)
++            return
++        }
++        let picker = CompositeImportPickerViewController(modes: modes)
++        picker.onConfirm = { [weak self] selected in
++            self?.confirmCompositeImport(content: content, modes: selected)
++        }
++        picker.onCancel = { [weak self] in
++            self?.cancelCompositeImport()
++        }
++        topVC.present(picker, animated: true)
++    }
++
++    private func confirmCompositeImport(content: String, modes: [PairingProtocol]) {
++        guard !modes.isEmpty else {
++            targetImportMode = nil
++            return
++        }
++        do {
++            try PairingFileManager.shared.importComposite(content: content, modes: modes)
++            targetImportMode = nil
++            refresh()
++        } catch {
++            activeAlert = .importError("Failed to import pairing file: \(error.localizedDescription)")
++        }
++    }
++
+     @MainActor
+     public func presentProtocolMismatchAlert(
+         saved: PairingProtocol,
+diff --git a/SideStore/Views/Settings/Advanced/UserCustomizations/UserCustomizationsView.swift b/SideStore/Views/Settings/Advanced/UserCustomizations/UserCustomizationsView.swift
+index 7298fef..37396e0 100644
+--- a/SideStore/Views/Settings/Advanced/UserCustomizations/UserCustomizationsView.swift
++++ b/SideStore/Views/Settings/Advanced/UserCustomizations/UserCustomizationsView.swift
+@@ -10,8 +10,8 @@ import SwiftUI
+ import Minimuxer
+ 
+ private extension Color {
+-    static let settingsRowBackground = Color.white.opacity(0.15)
+-    static let settingsDivider = Color.white.opacity(0.15)
++    static let settingsRowBackground = Color(uiColor: .secondarySystemGroupedBackground)
++    static let settingsDivider = Color(uiColor: .separator)
+ }
+ 
+ struct UserCustomizationsView: View {
+@@ -64,6 +64,9 @@ struct UserCustomizationsView: View {
+     @State private var wireGuardExportURL: URL? = nil
+ 
+     @State private var isFreeAccount: Bool = false
++    @State private var odaIsReady: Bool = false
++    @State private var hasAdiPb: Bool = false
++    @State private var adiPbSize: Int = 0
+ 
+     struct EditDialogState: Identifiable {
+         let id = UUID()
+@@ -84,14 +87,14 @@ struct UserCustomizationsView: View {
+                 VStack(alignment: .leading, spacing: 8) {
+                     Text("APPEARANCE & THEMES")
+                         .font(.system(size: 13, weight: .semibold))
+-                        .foregroundColor(Color.white.opacity(0.6))
++                        .foregroundColor(.secondary)
+                         .padding(.horizontal, 16)
+                     
+                     NavigationLink(destination: ThemePickerView()) {
+                         HStack {
+                             Text("Theme Manager")
+                                 .font(.system(size: 17, weight: .bold))
+-                                .foregroundColor(.white)
++                                .foregroundColor(.primary)
+                             Spacer()
+                             HStack(spacing: 6) {
+                                 Circle()
+@@ -99,7 +102,7 @@ struct UserCustomizationsView: View {
+                                     .frame(width: 14, height: 14)
+                                 Image(systemName: "chevron.right")
+                                     .font(.system(size: 14, weight: .semibold))
+-                                    .foregroundColor(Color.white.opacity(0.4))
++                                    .foregroundColor(.secondary)
+                             }
+                         }
+                         .padding(.horizontal, 16)
+@@ -113,7 +116,7 @@ struct UserCustomizationsView: View {
+                 VStack(alignment: .leading, spacing: 8) {
+                     Text("ANISETTE")
+                         .font(.system(size: 13, weight: .semibold))
+-                        .foregroundColor(Color.white.opacity(0.6))
++                        .foregroundColor(.secondary)
+                         .padding(.horizontal, 16)
+                     
+                     VStack(spacing: 0) {
+@@ -129,17 +132,69 @@ struct UserCustomizationsView: View {
+                             )
+                         )
+                         
++                        if useOnDeviceAnisette {
++                            divider
++                            
++                            HStack {
++                                VStack(alignment: .leading, spacing: 2) {
++                                    Text(NSLocalizedString("Libraries Status", comment: ""))
++                                        .font(.system(size: 17, weight: .bold))
++                                        .foregroundColor(.primary)
++                                    Text(NSLocalizedString("Local macOS emulation libraries for ADI", comment: ""))
++                                        .font(.system(size: 12, weight: .regular))
++                                        .foregroundColor(.secondary)
++                                }
++                                Spacer()
++                                HStack(spacing: 6) {
++                                    Circle()
++                                        .fill(odaIsReady ? Color.green : Color.orange)
++                                        .frame(width: 8, height: 8)
++                                    Text(odaIsReady ? NSLocalizedString("Ready", comment: "") : NSLocalizedString("Not Downloaded", comment: ""))
++                                        .font(.system(size: 14, weight: .semibold))
++                                        .foregroundColor(odaIsReady ? .green : .orange)
++                                }
++                            }
++                            .padding(.horizontal, 16)
++                            .padding(.vertical, 10)
++                            .frame(minHeight: 50)
++                            
++                            divider
++                            
++                            HStack {
++                                VStack(alignment: .leading, spacing: 2) {
++                                    Text(NSLocalizedString("Local Provisioning (adi.pb)", comment: ""))
++                                        .font(.system(size: 17, weight: .bold))
++                                        .foregroundColor(.primary)
++                                    Text(NSLocalizedString("Apple ID hardware token stored in Keychain", comment: ""))
++                                        .font(.system(size: 12, weight: .regular))
++                                        .foregroundColor(.secondary)
++                                }
++                                Spacer()
++                                HStack(spacing: 6) {
++                                    Circle()
++                                        .fill(hasAdiPb ? Color.green : Color.secondary)
++                                        .frame(width: 8, height: 8)
++                                    Text(hasAdiPb ? String(format: NSLocalizedString("Provisioned (%d B)", comment: ""), adiPbSize) : NSLocalizedString("Not Provisioned", comment: ""))
++                                        .font(.system(size: 14, weight: .semibold))
++                                        .foregroundColor(hasAdiPb ? .green : .secondary)
++                                }
++                            }
++                            .padding(.horizontal, 16)
++                            .padding(.vertical, 10)
++                            .frame(minHeight: 50)
++                        }
++                        
+                         divider
+                         
+                         NavigationLink(destination: AnisetteDataView()) {
+                             HStack {
+                                 Text("Anisette Client Configuration")
+                                     .font(.system(size: 17, weight: .bold))
+-                                    .foregroundColor(.white)
++                                    .foregroundColor(.primary)
+                                 Spacer()
+                                 Image(systemName: "chevron.right")
+                                     .font(.system(size: 14, weight: .semibold))
+-                                    .foregroundColor(Color.white.opacity(0.4))
++                                    .foregroundColor(.secondary)
+                             }
+                             .padding(.horizontal, 16)
+                             .frame(height: 50)
+@@ -157,7 +212,7 @@ struct UserCustomizationsView: View {
+                                         .foregroundColor(.red)
+                                     Text("Clear local Anisette provisioning data from Keychain")
+                                         .font(.system(size: 12, weight: .regular))
+-                                        .foregroundColor(Color.white.opacity(0.6))
++                                        .foregroundColor(.secondary)
+                                 }
+                                 Spacer()
+                                 Image(systemName: "trash")
+@@ -177,7 +232,7 @@ struct UserCustomizationsView: View {
+                 VStack(alignment: .leading, spacing: 8) {
+                     Text("SIDESIGN")
+                         .font(.system(size: 13, weight: .semibold))
+-                        .foregroundColor(Color.white.opacity(0.6))
++                        .foregroundColor(.secondary)
+                         .padding(.horizontal, 16)
+                     
+                     VStack(spacing: 0) {
+@@ -185,11 +240,11 @@ struct UserCustomizationsView: View {
+                             HStack {
+                                 Text("SideSign Client Configuration")
+                                     .font(.system(size: 17, weight: .bold))
+-                                    .foregroundColor(.white)
++                                    .foregroundColor(.primary)
+                                 Spacer()
+                                 Image(systemName: "chevron.right")
+                                     .font(.system(size: 14, weight: .semibold))
+-                                    .foregroundColor(Color.white.opacity(0.4))
++                                    .foregroundColor(.secondary)
+                             }
+                             .padding(.horizontal, 16)
+                             .frame(height: 50)
+@@ -199,14 +254,13 @@ struct UserCustomizationsView: View {
+                     .cornerRadius(14)
+                 }
+ 
+-                // Section 2: GENERAL
+                 generalSection
+ 
+                 // Section 2: APP VERIFICATION
+                 VStack(alignment: .leading, spacing: 8) {
+                     Text("APP VERIFICATION")
+                         .font(.system(size: 13, weight: .semibold))
+-                        .foregroundColor(Color.white.opacity(0.6))
++                        .foregroundColor(.secondary)
+                         .padding(.horizontal, 16)
+                     
+                     VStack(spacing: 0) {
+@@ -290,7 +344,7 @@ struct UserCustomizationsView: View {
+                 VStack(alignment: .leading, spacing: 8) {
+                     Text("EMPROXY & WIREGUARD")
+                         .font(.system(size: 13, weight: .semibold))
+-                        .foregroundColor(Color.white.opacity(0.6))
++                        .foregroundColor(.secondary)
+                         .padding(.horizontal, 16)
+                     
+                     VStack(spacing: 0) {
+@@ -298,12 +352,12 @@ struct UserCustomizationsView: View {
+                             VStack(alignment: .leading, spacing: 2) {
+                                 Text("Export WireGuard Config")
+                                     .font(.system(size: 17, weight: .bold))
+-                                    .foregroundColor(.white)
++                                    .foregroundColor(.primary)
+                                     .multilineTextAlignment(.leading)
+                                     .fixedSize(horizontal: false, vertical: true)
+                                 Text("Exports SideStore.conf to import into WireGuard VPN app")
+                                     .font(.system(size: 12, weight: .regular))
+-                                    .foregroundColor(Color.white.opacity(0.6))
++                                    .foregroundColor(.secondary)
+                                     .multilineTextAlignment(.leading)
+                                     .fixedSize(horizontal: false, vertical: true)
+                             }
+@@ -311,7 +365,7 @@ struct UserCustomizationsView: View {
+                             SwiftUI.Button(action: { exportWireGuardConfig() }) {
+                                 Image(systemName: "square.and.arrow.up")
+                                     .font(.system(size: 22, weight: .semibold))
+-                                    .foregroundColor(.white)
++                                    .foregroundColor(.primary)
+                                     .frame(width: 55, alignment: .center)
+                             }
+                         }
+@@ -344,7 +398,7 @@ struct UserCustomizationsView: View {
+                 VStack(alignment: .leading, spacing: 8) {
+                     Text("MINIMUXER BACKEND")
+                         .font(.system(size: 13, weight: .semibold))
+-                        .foregroundColor(Color.white.opacity(0.6))
++                        .foregroundColor(.secondary)
+                         .padding(.horizontal, 16)
+                     
+                     VStack(spacing: 0) {
+@@ -362,7 +416,7 @@ struct UserCustomizationsView: View {
+                                 HStack {
+                                     Text(backend.rawValue)
+                                         .font(.system(size: 17, weight: .bold))
+-                                        .foregroundColor(.white)
++                                        .foregroundColor(.primary)
+                                     Spacer()
+                                     if selectedBackend == backend {
+                                         Image(systemName: "checkmark")
+@@ -384,9 +438,9 @@ struct UserCustomizationsView: View {
+ 
+                 // Section 6: BACKGROUND SERVICE
+                 VStack(alignment: .leading, spacing: 8) {
+-                    Text("BACKGROUND SERVICE")
++                    Text(LocalizedStringKey("BACKGROUND SERVICE"))
+                         .font(.system(size: 13, weight: .semibold))
+-                        .foregroundColor(Color.white.opacity(0.6))
++                        .foregroundColor(.secondary)
+                         .padding(.horizontal, 16)
+                     
+                     VStack(spacing: 0) {
+@@ -407,18 +461,18 @@ struct UserCustomizationsView: View {
+                             }) {
+                                 HStack {
+                                     VStack(alignment: .leading, spacing: 3) {
+-                                        Text(mode.displayName)
++                                        Text(LocalizedStringKey(mode.displayName))
+                                             .font(.system(size: 17, weight: .bold))
+-                                            .foregroundColor(isBackgroundServiceEnabled ? .white : Color.white.opacity(0.4))
+-                                        Text(mode.subtitle)
++                                            .foregroundColor(isBackgroundServiceEnabled ? .primary : .secondary)
++                                        Text(LocalizedStringKey(mode.subtitle))
+                                             .font(.system(size: 13))
+-                                            .foregroundColor(Color.white.opacity(isBackgroundServiceEnabled ? 0.6 : 0.3))
++                                            .foregroundColor(.secondary)
+                                     }
+                                     Spacer()
+                                     if selectedBackgroundServiceMode == mode {
+                                         Image(systemName: "checkmark")
+                                             .font(.system(size: 16, weight: .bold))
+-                                            .foregroundColor(isBackgroundServiceEnabled ? Color(uiColor: ThemeManager.shared.primaryColor) : Color.white.opacity(0.3))
++                                            .foregroundColor(isBackgroundServiceEnabled ? Color(uiColor: ThemeManager.shared.primaryColor) : .secondary)
+                                     }
+                                 }
+                                 .padding(.horizontal, 16)
+@@ -439,7 +493,7 @@ struct UserCustomizationsView: View {
+             .padding(.top, 16)
+             .padding(.bottom, 32)
+         }
+-        .background(Color(uiColor: .settingsBackground).ignoresSafeArea())
++        .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
+         .navigationTitle("User Customizations")
+         #if !os(tvOS)
+         .navigationBarTitleDisplayMode(.large)
+@@ -528,20 +582,32 @@ struct UserCustomizationsView: View {
+         }
+         .task {
+             isFreeAccount = (try? await AuthManager.shared.getAuthenticatedTeam())?.type == .free
++            await refreshODAStatus()
++        }
++        .onAppear {
++            Task {
++                await refreshODAStatus()
++            }
+         }
+     }
+ 
++    private func refreshODAStatus() async {
++        odaIsReady = await OnDeviceAnisetteManager.shared.isReady()
++        hasAdiPb = OnDeviceAnisetteManager.shared.hasProvisionedAdiPb
++        adiPbSize = OnDeviceAnisetteManager.shared.provisionedAdiPbSize
++    }
++
+     private func toggleRow(title: String, subtitle: String? = nil, isOn: Binding<Bool>) -> some View {
+         HStack {
+             VStack(alignment: .leading, spacing: 2) {
+-                Text(NSLocalizedString(title, comment: ""))
++                Text(LocalizedStringKey(title))
+                     .font(.system(size: 17, weight: .bold))
+-                    .foregroundColor(.white)
++                    .foregroundColor(.primary)
+                     .fixedSize(horizontal: false, vertical: true)
+                 if let subtitle = subtitle {
+-                    Text(NSLocalizedString(subtitle, comment: ""))
++                    Text(LocalizedStringKey(subtitle))
+                         .font(.system(size: 12, weight: .regular))
+-                        .foregroundColor(Color.white.opacity(0.6))
++                        .foregroundColor(.secondary)
+                         .fixedSize(horizontal: false, vertical: true)
+                 }
+             }
+@@ -566,14 +632,14 @@ struct UserCustomizationsView: View {
+         SwiftUI.Button(action: onTap) {
+             VStack(alignment: .leading, spacing: 6) {
+                 VStack(alignment: .leading, spacing: 2) {
+-                    Text(NSLocalizedString(title, comment: ""))
++                    Text(LocalizedStringKey(title))
+                         .font(.system(size: 17, weight: .bold))
+-                        .foregroundColor(.white)
++                        .foregroundColor(.primary)
+                         .fixedSize(horizontal: false, vertical: true)
+                     if let subtitle = subtitle {
+-                        Text(NSLocalizedString(subtitle, comment: ""))
++                        Text(LocalizedStringKey(subtitle))
+                             .font(.system(size: 12, weight: .regular))
+-                            .foregroundColor(Color.white.opacity(0.6))
++                            .foregroundColor(.secondary)
+                             .fixedSize(horizontal: false, vertical: true)
+                     }
+                 }
+@@ -581,12 +647,12 @@ struct UserCustomizationsView: View {
+                 HStack {
+                     Text(value.isEmpty ? placeholder : (unit != nil ? "\(value) \(unit!)" : value))
+                         .font(.system(size: 15))
+-                        .foregroundColor(value.isEmpty ? Color.white.opacity(0.3) : .white)
++                        .foregroundColor(value.isEmpty ? .secondary : .primary)
+                     Spacer()
+                 }
+                 .padding(.horizontal, 12)
+                 .padding(.vertical, 8)
+-                .background(Color.white.opacity(0.08))
++                .background(Color(uiColor: .tertiarySystemGroupedBackground))
+                 .cornerRadius(8)
+             }
+             .padding(.horizontal, 16)
+@@ -599,7 +665,7 @@ struct UserCustomizationsView: View {
+         VStack(alignment: .leading, spacing: 8) {
+             Text("CELLULAR REFRESH")
+                 .font(.system(size: 13, weight: .semibold))
+-                .foregroundColor(Color.white.opacity(0.6))
++                .foregroundColor(.secondary)
+                 .padding(.horizontal, 16)
+ 
+             VStack(spacing: 0) {
+@@ -782,7 +848,7 @@ struct UserCustomizationsView: View {
+         VStack(alignment: .leading, spacing: 8) {
+             Text("GENERAL")
+                 .font(.system(size: 13, weight: .semibold))
+-                .foregroundColor(Color.white.opacity(0.6))
++                .foregroundColor(.secondary)
+                 .padding(.horizontal, 16)
+             
+             VStack(spacing: 0) {
+@@ -811,15 +877,15 @@ struct UserCustomizationsView: View {
+                 HStack {
+                     Text("Customize Extensions")
+                         .font(.system(size: 17, weight: .bold))
+-                        .foregroundColor(.white)
++                        .foregroundColor(.primary)
+                     Spacer()
+                     Picker("", selection: customizeAppExtensionsBinding) {
+                         ForEach(AppExtensionCustomization.allCases) { (option: AppExtensionCustomization) in
+-                            Text(option.displayName).tag(option)
++                            Text(LocalizedStringKey(option.displayName)).tag(option)
+                         }
+                     }
+                     .pickerStyle(.menu)
+-                    .tint(Color.white.opacity(0.7))
++                    .tint(.secondary)
+                 }
+                 .padding(.horizontal, 16)
+                 .padding(.vertical, 10)
+@@ -830,7 +896,7 @@ struct UserCustomizationsView: View {
+                 HStack {
+                     Text("Default Import Mode")
+                         .font(.system(size: 17, weight: .bold))
+-                        .foregroundColor(.white)
++                        .foregroundColor(.primary)
+                     Spacer()
+                     Picker("", selection: appImportSourceModeBinding) {
+                         ForEach(AppImportSourceMode.allCases) { (option: AppImportSourceMode) in
+@@ -838,7 +904,7 @@ struct UserCustomizationsView: View {
+                         }
+                     }
+                     .pickerStyle(.menu)
+-                    .tint(Color.white.opacity(0.7))
++                    .tint(.secondary)
+                 }
+                 .padding(.horizontal, 16)
+                 .padding(.vertical, 10)
+@@ -1047,14 +1113,15 @@ struct UserCustomizationsView: View {
+             Task {
+                 await AuthManager.shared.signOut(keepCertificate: true, keepAnisetteData: false, keepAnisetteHeaders: keepHeaders)
+                 debugLog("Reset adi.pb (keepAnisetteHeaders: \(keepHeaders)) and signed out")
++                await refreshODAStatus()
+                 if let topVC = UIApplication.shared.topViewController() {
+-                    let detail = keepHeaders
+-                        ? NSLocalizedString("Signed out of Apple ID. You can now sign back in with fresh provisioning.", comment: "")
+-                        : NSLocalizedString("Signed out of Apple ID. Reset adi.pb and header configs to defaults.", comment: "")
+-                    ToastView(
+-                        text: NSLocalizedString("Cleared adi.pb!", comment: ""),
+-                        detailText: detail
+-                    ).show(in: topVC)
++                    let alert = UIAlertController(
++                        title: NSLocalizedString("Cleared adi.pb!", comment: ""),
++                        message: NSLocalizedString("Please log back into Apple ID in SideStore.", comment: ""),
++                        preferredStyle: .alert
++                    )
++                    alert.addAction(UIAlertAction(title: NSLocalizedString("OK", comment: ""), style: .default, handler: nil))
++                    topVC.present(alert, animated: true, completion: nil)
+                 }
+             }
+         }
