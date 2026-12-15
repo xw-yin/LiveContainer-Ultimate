@@ -3830,7 +3830,7 @@ index dcd7db8..8e95d27 100644
              Group {
                  if showCopiedToast {
 diff --git a/SideStore/Views/Settings/Advanced/NetworkDiscovery/BonjourDiscoveryView.swift b/SideStore/Views/Settings/Advanced/NetworkDiscovery/BonjourDiscoveryView.swift
-index c35bbae..6cd5def 100644
+index c35bbae..5ae66f1 100644
 --- a/SideStore/Views/Settings/Advanced/NetworkDiscovery/BonjourDiscoveryView.swift
 +++ b/SideStore/Views/Settings/Advanced/NetworkDiscovery/BonjourDiscoveryView.swift
 @@ -268,7 +268,7 @@ struct ServiceTypesView: View {
@@ -3914,6 +3914,15 @@ index c35bbae..6cd5def 100644
                      }
                  }
                  
+@@ -1112,7 +1112,7 @@ struct ServiceDetailView: View {
+ 
+ // A simple key-value row with tap-to-copy and context menu
+ private struct DetailRow: View {
+-    let label: String
++    let label: LocalizedStringKey
+     let value: String
+     var tag: String? = nil
+     var onCopy: ((String) -> Void)? = nil
 diff --git a/SideStore/Views/Settings/Advanced/NetworkDiscovery/BonjourDiscoveryViewModel.swift b/SideStore/Views/Settings/Advanced/NetworkDiscovery/BonjourDiscoveryViewModel.swift
 index c6b0155..5edb6e5 100644
 --- a/SideStore/Views/Settings/Advanced/NetworkDiscovery/BonjourDiscoveryViewModel.swift
