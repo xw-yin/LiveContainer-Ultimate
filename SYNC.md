@@ -38,6 +38,21 @@ refresh XPC 通道转交 guest 的 `SideStoreRefreshService`
 RefreshAllAppsIntent 路由，未搬 SideStoreClient 整套。
 keychain 登录共享补丁（6dd5d0a2）在同一 stage3 补丁内。
 
+## 批一：付费证书（企业签名 + 配对本机）
+
+`SideStorePatches/sidestore-batch1-paid-certificate.patch`（apply 顺序在
+stage3 之后）：企业签名全套（355c4c27 + 93636828/adc693db/9e43f254
+修复链；6d38344e 在社区基座上无事可做，基座已逐个装描述文件）、
+Pair This Device（57e39e04/bfd5a197/a660193d/81010d42/02a91353）、
+我的应用签名方式横幅、证书持久化（492931d5：去掉 keychain
+synchronizable 绕 4KB 上限，stage3 的 access group 共享保留）、
+证书撤销崩溃修复（d21f4046）、SignableCertificates/ProfileManagement
+增量与 87d384d3 导入即入库。适配点：设置高级区 12/13 行替换
+storyboard 里已死的 Prompt AppExtns cell；PipelineHandler 保留基座
+AppID 复选框弹窗（wildcard 默认不追加 Team ID）；原库无关改动
+（UI 改版、指纹兜底、刷新历史等）未带入。宿主 Info.plist 已含
+`_remotepairing-pairable-host._tcp`，配对权限检测无需另加。
+
 ## 构建
 
 push main（忽略 docs/md/loopback-overrides）或手动 workflow_dispatch，

@@ -35,7 +35,8 @@
 "crt-Mg-lbl.text" = "证书管理";
 "bkp-Rst-lbl.text" = "备份与恢复";
 "usr-Cst-lbl.text" = "用户自定义";
-"Fq5-2u-Lge.text" = "安装前提示自定义 App 扩展";
+"ent-Pr-lbl.text" = "配对这台设备";
+"ent-Sg-lbl.text" = "签名方式";
 "jFh-36-AP2.text" = "开发者选项";
 "exp-feat-label.text" = "实验性功能";
 "Ddg-UQ-KJ8.title" = "设置";

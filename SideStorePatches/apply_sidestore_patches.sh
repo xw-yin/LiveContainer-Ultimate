@@ -21,6 +21,19 @@ set -euo pipefail
 #      manual/shortcut refresh stays on Ultimate's performRefreshForReal
 #      intent routing) + keychain login sharing for the LiveProcess
 #      shortcut flow (6dd5d0a2 + 55ffb86d + f6969852 compile fixes).
+#   6. Batch 1 (paid certificate): enterprise signing suite (355c4c27 +
+#      93636828/adc693db/9e43f254 fix chain; 6d38344e is moot here, the
+#      community base already loops per-profile), Pair This Device
+#      (57e39e04/bfd5a197/a660193d/81010d42/02a91353), signing-mode banner,
+#      certificate persistence (492931d5: drops synchronizable so the cert
+#      item escapes the 4KB iCloud limit; stage 3's access-group sharing
+#      stays), certificate-revoke crash fix (d21f4046), SignableCertificates
+#      / ProfileManagement increments + 87d384d3 import-immediately.
+#      Adapted to the community base: Settings advanced rows 12/13 replace
+#      the dead Prompt AppExtns storyboard cell, PipelineHandler keeps the
+#      base AppID checkbox alert (wildcard defaults appendTeamID off), and
+#      unrelated fork changes (UI redesign, fingerprint fallbacks, refresh
+#      history) are not carried over.
 # The former tiered portal fallback patch is dropped: GetMoreRAM's
 # free-team fallback in FetchProvisioningProfilesOperation supersedes it.
 
@@ -75,6 +88,7 @@ apply_patch "$TARGET_DIR" sidestore-4ef5e75d-self-app-resigned-id.patch
 apply_patch "$TARGET_DIR" sidestore-9a802621-foreground-reconnect.patch
 apply_patch "$TARGET_DIR" sidestore-6c257acf-getmoreram-adapted.patch
 apply_patch "$TARGET_DIR" sidestore-stage3-automatic-refresh-keychain.patch
+apply_patch "$TARGET_DIR" sidestore-batch1-paid-certificate.patch
 
 echo "==> Verifying applied diffs"
 git -C "$TARGET_DIR/Dependencies/SideSign" diff --stat
