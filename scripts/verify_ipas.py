@@ -126,9 +126,9 @@ def verify_ipa(path: str, edition: str) -> None:
         settings_zh_blob = b"".join(z.read(n) for n in names if n.startswith(ss_zh_prefix + "Settings.storyboardc/") and not n.endswith("/"))
         main_zh_blob = b"".join(z.read(n) for n in names if n.startswith(ss_zh_prefix + "Main.storyboardc/") and not n.endswith("/"))
         header_zh_blob = b"".join(z.read(n) for n in names if (n == ss_zh_prefix + "InstalledAppsCollectionHeaderView.nib" or n.startswith(ss_zh_prefix + "InstalledAppsCollectionHeaderView.nib/")) and not n.endswith("/"))
-        for expected_zh in ("后台自动刷新", "支持开发团队", "更改应用图标", "设置"):
+        for expected_zh in ("后台刷新", "查看刷新记录", "配对这台设备", "设置"):  # batch 4: fork zh-Hans; Patreon/icon sections removed
             assert has_localized_text(settings_zh_blob, expected_zh), f"Compiled Settings.storyboardc missing '{expected_zh}'!"
-        for expected_zh in ("我的应用", "浏览", "资讯"):
+        for expected_zh in ("我的应用", "浏览", "新闻"):  # batch 4: fork zh-Hans wording
             assert has_localized_text(main_zh_blob, expected_zh), f"Compiled Main.storyboardc missing '{expected_zh}'!"
         assert has_localized_text(header_zh_blob, "全部刷新"), "Compiled InstalledAppsCollectionHeaderView.nib missing '全部刷新'!"
         print(f"  [OK] Embedded SideStore {ss_ver}: retention + fallback + refreshall + native ibtool zh-Hans storyboards verified")
