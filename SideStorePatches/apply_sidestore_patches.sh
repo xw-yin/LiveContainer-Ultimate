@@ -50,6 +50,28 @@ set -euo pipefail
 #      wireless-pair consumers all use V1) and its resolveFirstService
 #      lacks the domain/isPreferredCandidate parameters the minimuxer
 #      stack's loopback-preferring discovery relies on.
+#   8. Batch 3 (behavior fixes, final-tree semantics, adapted to the
+#      community base): reconcile/cache-prune LiveContainer guards
+#      (609317df; 16405ba7's aggressive uninstalled-app deletion never
+#      existed in this base, so it is a no-op here), transport batch held
+#      across the whole refresh pipeline incl. readiness + host app
+#      refreshed last + cellular tunnel-stabilization gate + gray
+#      unchecked-transport status dot (61a272d4/5a59a78e/4bbe98a9/
+#      7caf077b/8437a8c2; BackgroundTasks import already arrived with
+#      stage 3), dual-mode install fallback + real error descriptions
+#      (3990d5fb), pairing protocol version isolation at storage/use AND
+#      display layers (6b38153e — this supersedes batch 2's deliberate
+#      both-protocols display; composite import still saves both subsets)
+#      plus pairing detection/App Group mirror (5aef228c), GSA/anisette
+#      chain (9fdac155/eea0107f/5aef228c: Windows anisette default,
+#      blocked client-info/UA sanitization, SIM-resync ADI purge, ODA
+#      remote fallback; ee0cdc00 offline catalog stays local-only),
+#      manual-refresh history recorder + console log retention
+#      (7557ef8d/9a36420d, feeding batch 2's Refresh Attempts page), and
+#      shortcut background-auth presenter fallback (dc6903ed adapted to
+#      SignInHandler/SignInFlowHandler — this base has no silentSignIn,
+#      so the guard fails clearly at authenticationLoop; d32f443a's
+#      noInstalledApps catch already exists in the intents).
 # The former tiered portal fallback patch is dropped: GetMoreRAM's
 # free-team fallback in FetchProvisioningProfilesOperation supersedes it.
 
@@ -106,6 +128,7 @@ apply_patch "$TARGET_DIR" sidestore-6c257acf-getmoreram-adapted.patch
 apply_patch "$TARGET_DIR" sidestore-stage3-automatic-refresh-keychain.patch
 apply_patch "$TARGET_DIR" sidestore-batch1-paid-certificate.patch
 apply_patch "$TARGET_DIR" sidestore-batch2-pages.patch
+apply_patch "$TARGET_DIR" sidestore-batch3-behavior.patch
 
 echo "==> Verifying applied diffs"
 git -C "$TARGET_DIR/Dependencies/SideSign" diff --stat

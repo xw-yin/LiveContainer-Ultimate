@@ -1434,3 +1434,4 @@
 "Would you like to remove this app's extensions so they don't count towards your limit? There are %d Extensions" = "是否移除此 App 的扩展，使其不计入限制？共有 %d 个扩展";
 "HostID" = "HostID";
 "SystemBUID" = "SystemBUID";
+"Background refresh requires authentication. Please open LiveContainer to sign in." = "后台刷新需要进行身份验证。请打开 LiveContainer 登录。";

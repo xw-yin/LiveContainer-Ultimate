@@ -1,0 +1,1334 @@
+diff --git a/AltStore/Core/Extensions/UserDefaults+AltStore.swift b/AltStore/Core/Extensions/UserDefaults+AltStore.swift
+index f5128ab..0ad2398 100644
+--- a/AltStore/Core/Extensions/UserDefaults+AltStore.swift
++++ b/AltStore/Core/Extensions/UserDefaults+AltStore.swift
+@@ -49,7 +49,13 @@ public extension UserDefaults
+         set { self.set(newValue, forKey: #function) }
+     }
+     @objc var menuAnisetteURL: String {
+-        get { self.string(forKey: #function) ?? "" }
++        get {
++            let val = self.string(forKey: #function) ?? ""
++            if val.isEmpty || val.contains("ani.sidestore.io") {
++                return AppConstants.Anisette.Servers.defaultServerURL
++            }
++            return val
++        }
+         set { self.set(newValue, forKey: #function) }
+     }
+     @objc var menuAnisetteList: String {
+@@ -61,11 +67,23 @@ public extension UserDefaults
+         set { self.set(newValue, forKey: #function) }
+     }
+     @objc var customAnisetteClientInfo: String? {
+-        get { self.string(forKey: #function) }
++        get {
++            let val = self.string(forKey: #function)
++            if let v = val, v.contains("Pixel") || v.contains("Android") || v.contains("MacBookPro18,3") || v.contains("macOS;26.6") || v.contains("dt.Xcode") {
++                return AppConstants.Anisette.defaultClientInfo
++            }
++            return val
++        }
+         set { self.set(newValue, forKey: #function) }
+     }
+     @objc var customAnisetteUserAgent: String? {
+-        get { self.string(forKey: #function) }
++        get {
++            let val = self.string(forKey: #function)
++            if let v = val, v.contains("Macintosh; Intel Mac OS X 26_6") || v.contains("OS X 26.6") || v.contains("dt.Xcode") {
++                return AppConstants.Anisette.defaultUserAgent
++            }
++            return val
++        }
+         set { self.set(newValue, forKey: #function) }
+     }
+     @objc var customAnisetteDeviceID: String? {
+diff --git a/AltStore/Info.plist b/AltStore/Info.plist
+index 59ac9d1..8fe0cc0 100644
+--- a/AltStore/Info.plist
++++ b/AltStore/Info.plist
+@@ -3,7 +3,7 @@
+ <plist version="1.0">
+ <dict>
+ 	<key>ALTAnisetteURL</key>
+-	<string>https://ani.sidestore.io</string>
++	<string>https://win.ani.sidestore.io</string>
+ 	<key>CFBundleDevelopmentRegion</key>
+ 	<string>$(DEVELOPMENT_LANGUAGE)</string>
+ 	<key>CFBundleDocumentTypes</key>
+diff --git a/AltStore/Managing Apps/AppManager.swift b/AltStore/Managing Apps/AppManager.swift
+index 6d296fb..aee68d7 100644
+--- a/AltStore/Managing Apps/AppManager.swift	
++++ b/AltStore/Managing Apps/AppManager.swift	
+@@ -93,6 +93,12 @@ final class AppManager: ObservableObject, @unchecked Sendable
+ 
+                     guard app.isActive, !self.isActivelyManagingApp(withBundleID: app.bundleIdentifier) else { continue }
+ 
++                    if Bundle.isBundledWithLiveContainer {
++                        // In LiveContainer, signed apps are managed in guest containers without system-level UTI declarations.
++                        // Do not reconcile or delete them. (xw-yin/SideStore 609317df)
++                        continue
++                    }
++
+                     let isDeclared = UTType(app.installedAppUTI)?.isDeclared ?? false
+                     guard !isDeclared, !legacyApps.contains(app.bundleIdentifier) else { continue }
+ 
+@@ -862,7 +868,20 @@ extension AppManager: PipelineProgress, PipelineExecutionContext, PipelineErrorL
+             case .removeApp, .removeDeactivatedApp: localizedTitle = String(format: NSLocalizedString("Failed to Remove %@", comment: ""), appName)
+         }
+         
+-        let nsError = error as NSError
++        // Surface the real error description instead of a generic NSError
++        // rendering (xw-yin/SideStore 3990d5fb).
++        var userInfo = (error as NSError).userInfo
++        let realDescription: String = {
++            if let localized = error as? LocalizedError, let desc = localized.errorDescription, !desc.isEmpty {
++                return desc
++            }
++            if let customDesc = (error as? CustomStringConvertible)?.description, !customDesc.isEmpty {
++                return customDesc
++            }
++            return error.localizedDescription
++        }()
++        userInfo[NSLocalizedDescriptionKey] = realDescription
++        let nsError = NSError(domain: (error as NSError).domain, code: (error as NSError).code, userInfo: userInfo)
+         let mappedError = nsError.withLocalizedTitle(localizedTitle)
+         return mappedError
+     }
+diff --git a/AltStore/My Apps/MyAppsViewController.swift b/AltStore/My Apps/MyAppsViewController.swift
+index 6498cd2..87fe49f 100644
+--- a/AltStore/My Apps/MyAppsViewController.swift	
++++ b/AltStore/My Apps/MyAppsViewController.swift	
+@@ -158,11 +158,11 @@ class MyAppsViewController: UICollectionViewController
+         if minimuxerStatusCheckTask == nil {
+             minimuxerStatusCheckTask = Task {
+                 let status = await isMinimuxerReady()
+-                updateStatusDot(isReady: status.isSuccess)
++                updateStatusDot(result: status.mapError { $0 as Error })
+                 // Listen to subsequent updates reactively
+                 for await result in minimuxerStatusPublisher.values {
+                     guard !Task.isCancelled else { break }
+-                    updateStatusDot(isReady: result.isSuccess)
++                    updateStatusDot(result: result)
+                 }
+             }
+         }
+@@ -252,7 +252,7 @@ class MyAppsViewController: UICollectionViewController
+         return nil
+     }
+ 
+-    private func updateStatusDot(isReady: Bool)
++    private func updateStatusDot(result: Result<Bool, Error>)
+     {
+         DispatchQueue.main.async { [weak self] in
+             guard let self = self else { return }
+@@ -263,7 +263,16 @@ class MyAppsViewController: UICollectionViewController
+                 return
+             }
+             
+-            let targetColor: UIColor = isReady ? .systemGreen : .systemRed
++            // Unknown (unchecked) transport is gray, not red: it has not
++            // failed, it just has not been verified yet.
++            // (xw-yin/SideStore 7caf077b, adapted to the base's Bool dot)
++            let targetColor: UIColor = {
++                switch result {
++                case .success(true): return .systemGreen
++                case .success(false): return .systemGray
++                case .failure: return .systemRed
++                }
++            }()
+             
+             let updateColorClosure: () -> Void = { [weak self] in
+                 guard let self = self, let existingDot = self.statusDotView else { return }
+@@ -806,6 +815,10 @@ private extension MyAppsViewController
+     {
+         let group = AppManager.shared.refresh(installedApps, presentingViewController: self, group: self.isRefreshingAllApps ? self.refreshGroup : nil)
+         group.completionHandler = { (results) in
++            // Record manual refreshes in the persistent refresh history
++            // (xw-yin/SideStore 7557ef8d).
++            RefreshHistoryRecorder.recordManualRefresh(results: results)
++
+             DispatchQueue.main.async {
+                 let failures = results.compactMapValues { (result) -> Error? in
+                     switch result
+diff --git a/Shared/Extensions/Bundle+AltStore.swift b/Shared/Extensions/Bundle+AltStore.swift
+index 93841bf..2151c38 100644
+--- a/Shared/Extensions/Bundle+AltStore.swift
++++ b/Shared/Extensions/Bundle+AltStore.swift
+@@ -50,6 +50,15 @@ public extension Bundle
+     // are not validated against their provisioning profile.
+     static let isBundledWithLiveContainer = Bundle.main.bundleURL.lastPathComponent == "SideStoreApp.framework" || Bundle.main.bundleURL.lastPathComponent == "LiveWidgetExtension.appex"
+ 
++    // @livecontainer
++    static var lcBundle: Bundle? {
++        Bundle(url: Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent())
++    }
++
++    static var realMainBundle: Bundle {
++        Bundle.isBundledWithLiveContainer ? Bundle.lcBundle ?? Bundle.main : Bundle.main
++    }
++
+     var infoPlistURL: URL {
+         let infoPlistURL = self.bundleURL.appendingPathComponent("Info.plist")
+         return infoPlistURL
+diff --git a/SideStore/AppBootManager.swift b/SideStore/AppBootManager.swift
+index a4c402e..6267f02 100644
+--- a/SideStore/AppBootManager.swift
++++ b/SideStore/AppBootManager.swift
+@@ -51,6 +51,49 @@ public final class AppBootManager: @unchecked Sendable {
+     }
+     
+     private init() {}
++
++    // @livecontainer: App Group pairing file scan (xw-yin/SideStore
++    // 5aef228c pairing detection, final form). Resolves only the protocol
++    // supported by this OS, including legacy and LiveContainer
++    // shared-container files.
++    public nonisolated func getSavedPairingFile() -> String? {
++        guard !UserDefaults.standard.isPairingReset else { return nil }
++        let fm = FileManager.default
++        let manager = PairingFileManager.shared
++        let pairingFileName = manager.pairingFileURL(for: manager.defaultProtocol()).lastPathComponent
++        let fileNames = [pairingFileName, AppConstants.Pairing.legacyPairingFileName]
++        var directories = [fm.documentsDirectory]
++        if let groupURL = fm.altstoreSharedDirectory {
++            directories.append(groupURL)
++            directories.append(groupURL.appendingPathComponent("Documents"))
++        }
++
++        for directory in directories {
++            for name in fileNames {
++                let fileURL = directory.appendingPathComponent(name)
++                if let contents = try? String(contentsOf: fileURL),
++                   (try? manager.parse(content: contents)) != nil {
++                    return contents
++                }
++            }
++        }
++        for bundle in [Bundle.main, Bundle.realMainBundle] {
++            if let url = bundle.url(forResource: "ALTPairingFile", withExtension: "mobiledevicepairing"),
++               fm.fileExists(atPath: url.path),
++               let data = fm.contents(atPath: url.path),
++               let contents = String(data: data, encoding: .utf8),
++               (try? manager.parse(content: contents)) != nil {
++                return contents
++            }
++            if let plistString = bundle.object(forInfoDictionaryKey: "ALTPairingFile") as? String,
++               !plistString.isEmpty,
++               !plistString.contains("insert pairing file here"),
++               (try? manager.parse(content: plistString)) != nil {
++                return plistString
++            }
++        }
++        return nil
++    }
+     
+ 
+     /// Upper bound for waiting on a minimuxer startup. A startup that stalls
+@@ -170,6 +213,9 @@ public final class AppBootManager: @unchecked Sendable {
+         }
+ 
+         let preferred = PairingFileManager.shared.preferredProtocol
++            ?? PairingFileManager.shared.persistedActiveProtocol
++            ?? (try? PairingFileManager.shared.parse(content: pairingFile).mode)
++            ?? PairingFileManager.shared.defaultProtocol()
+         try await minimuxerStart(pairingFile, preferred: preferred)
+         
+         // Validate the pairing by trying to fetch the UDID
+diff --git a/SideStore/AppConstants.swift b/SideStore/AppConstants.swift
+index de03a9c..3dbba7d 100644
+--- a/SideStore/AppConstants.swift
++++ b/SideStore/AppConstants.swift
+@@ -96,7 +96,8 @@ public enum AppConstants {
+ 
+         public enum Servers {
+             public static let defaultSource        = "https://servers.sidestore.io/servers.json"
+-            public static let defaultServerURL     = "https://ani.sidestore.io"
++            public static let defaultServerURL     = "https://win.ani.sidestore.io"
++            public static let secondaryServerURL   = "https://ani.jkcoxson.com"
+             public static let connectivityCheckURL = URL(string: "https://www.apple.com/library/test/success.html")!
+         }
+ 
+diff --git a/SideStore/Core/Anisette/AnisetteConfigManager.swift b/SideStore/Core/Anisette/AnisetteConfigManager.swift
+index 161f608..13539bb 100644
+--- a/SideStore/Core/Anisette/AnisetteConfigManager.swift
++++ b/SideStore/Core/Anisette/AnisetteConfigManager.swift
+@@ -130,8 +130,23 @@ public actor AnisetteConfigManager {
+             return config
+         }()
+ 
+-        let resolvedClientInfo   = (udClientInfo?.isEmpty == false ? udClientInfo : fileConfig?.clientInfo) ?? AppConstants.Anisette.defaultClientInfo
+-        let resolvedUserAgent    = (udUserAgent?.isEmpty == false ? udUserAgent : fileConfig?.userAgent) ?? AppConstants.Anisette.defaultUserAgent
++        var resolvedClientInfo = (udClientInfo?.isEmpty == false ? udClientInfo : fileConfig?.clientInfo) ?? AppConstants.Anisette.defaultClientInfo
++        if resolvedClientInfo.contains("Pixel") || resolvedClientInfo.contains("Android") || resolvedClientInfo.contains("MacBookPro18,3") || resolvedClientInfo.contains("macOS;26.6") || resolvedClientInfo.contains("dt.Xcode") {
++            debugLog("[AnisetteConfigManager] Migrating legacy/blocked client_info to Windows default")
++            resolvedClientInfo = AppConstants.Anisette.defaultClientInfo
++            if udClientInfo != nil {
++                ud.customAnisetteClientInfo = resolvedClientInfo
++            }
++        }
++
++        var resolvedUserAgent = (udUserAgent?.isEmpty == false ? udUserAgent : fileConfig?.userAgent) ?? AppConstants.Anisette.defaultUserAgent
++        if resolvedUserAgent.contains("Macintosh; Intel Mac OS X 26_6") || resolvedUserAgent.contains("OS X 26.6") || resolvedUserAgent.contains("dt.Xcode") {
++            debugLog("[AnisetteConfigManager] Migrating legacy macOS/Xcode user agent to Windows default")
++            resolvedUserAgent = AppConstants.Anisette.defaultUserAgent
++            if udUserAgent != nil {
++                ud.customAnisetteUserAgent = resolvedUserAgent
++            }
++        }
+         let resolvedDeviceID     = (udDeviceID?.isEmpty == false ? udDeviceID : fileConfig?.customDeviceID)
+         let resolvedLocalUserID  = (udLocalUserID?.isEmpty == false ? udLocalUserID : fileConfig?.customLocalUserID)
+         let resolvedLocale       = (udLocale?.isEmpty == false ? udLocale : fileConfig?.customLocale)
+diff --git a/SideStore/Core/Anisette/AnisetteProvider.swift b/SideStore/Core/Anisette/AnisetteProvider.swift
+index bd62860..d364030 100644
+--- a/SideStore/Core/Anisette/AnisetteProvider.swift
++++ b/SideStore/Core/Anisette/AnisetteProvider.swift
+@@ -13,7 +13,12 @@ enum AnisetteProvider {
+     static func fetch(handler: AnisetteServerHandler? = nil) async throws -> ALTAnisetteData {
+         if UserDefaults.standard.useOnDeviceAnisette {
+             debugLog("[AnisetteProvider] Fetching anisette via On-Device Anisette (ODA)...")
+-            return try await OnDeviceAnisetteManager.shared.fetchAnisetteData()
++            do {
++                return try await OnDeviceAnisetteManager.shared.fetchAnisetteData()
++            } catch {
++                debugLog("[AnisetteProvider] On-Device Anisette failed (\(error.localizedDescription)). Falling back to remote servers...")
++                return try await fetchRemote(handler: handler)
++            }
+         } else {
+             debugLog("[AnisetteProvider] Fetching anisette via remote server...")
+             return try await fetchRemote(handler: handler)
+@@ -42,22 +47,36 @@ enum AnisetteProvider {
+             existingAdiBlob: existingBlob,
+             headers: headers,
+             onError: { error in
+-                if let anisetteError = error as? SideSign.AnisetteError,
+-                   case .outdatedV1Server(let serverURL, _) = anisetteError {
+-                    if UserDefaults.standard.defaultServerURL == serverURL.absoluteString {
++                if let anisetteError = error as? SideSign.AnisetteError {
++                    switch anisetteError {
++                    case .incorrectlyProvisioned:
++                        debugLog("[AnisetteProvider] State de-synced / corrupt ADI blob detected. Purging stored adi.pb...")
++                        AnisetteConfigManager.shared.anisetteAdiBlob = nil
+                         return true
+-                    }
+-                    if let handler = handler {
+-                        let shouldContinue = try await handler.warnOutdatedAnisetteServer()
+-                        if shouldContinue {
+-                            UserDefaults.standard.defaultServerURL = serverURL.absoluteString
++                    case .badServerResponse(_, let payload) where payload.contains("-45061"):
++                        debugLog("[AnisetteProvider] State de-synced / corrupt ADI blob detected (-45061). Purging stored adi.pb...")
++                        AnisetteConfigManager.shared.anisetteAdiBlob = nil
++                        return true
++                    case .outdatedV1Server(let serverURL, _):
++                        if UserDefaults.standard.defaultServerURL == serverURL.absoluteString {
++                            return true
++                        }
++                        if let handler = handler {
++                            let shouldContinue = try await handler.warnOutdatedAnisetteServer()
++                            if shouldContinue {
++                                UserDefaults.standard.defaultServerURL = serverURL.absoluteString
++                            }
++                            return shouldContinue
+                         }
+-                        return shouldContinue
++                    default:
++                        break
+                     }
+                 }
+                 return false
+             },
+             onSuccess: { successfulServer in
++                // SideSign's SIM resync uses activeMode to locate this server.
++                provider.setMode(.remote(server: successfulServer))
+                 UserDefaults.standard.menuAnisetteURL = successfulServer.absoluteString
+                 debugLog("[AnisetteProvider] Successfully fetched Anisette data from \(successfulServer.absoluteString)")
+             }
+diff --git a/SideStore/Core/Anisette/AnisetteServersManager.swift b/SideStore/Core/Anisette/AnisetteServersManager.swift
+index 812acdc..5da5321 100644
+--- a/SideStore/Core/Anisette/AnisetteServersManager.swift
++++ b/SideStore/Core/Anisette/AnisetteServersManager.swift
+@@ -55,6 +55,12 @@ public actor AnisetteServersManager {
+ 
+     // MARK: - Local Persistence & In-Memory Caching
+ 
++    public static let defaultInitialServers: [AnisetteServerItem] = [
++        AnisetteServerItem(name: "SideStore (Windows ADI)", address: AppConstants.Anisette.Servers.defaultServerURL, isHidden: false),
++        AnisetteServerItem(name: "Jkcoxson (Windows)", address: AppConstants.Anisette.Servers.secondaryServerURL, isHidden: false),
++        AnisetteServerItem(name: "SideStore (.io)", address: "https://ani.sidestore.io", isHidden: false)
++    ]
++
+     public func loadLocalServers() -> [AnisetteServerItem] {
+         if let cached = inMemoryServersCache {
+             return cached
+@@ -62,6 +68,12 @@ public actor AnisetteServersManager {
+ 
+         let fileManager = FileManager.default
+ 
++        // Migrate default menuAnisetteURL if still pointed to ani.sidestore.io
++        let currentURL = UserDefaults.standard.menuAnisetteURL
++        if currentURL.isEmpty || currentURL.contains("ani.sidestore.io") {
++            UserDefaults.standard.menuAnisetteURL = AppConstants.Anisette.Servers.defaultServerURL
++        }
++
+         // If user-facing file was deleted by user, restore from private internal mirror backup
+         if !fileManager.fileExists(atPath: userFacingFileURL.path) && fileManager.fileExists(atPath: privateBackupFileURL.path) {
+             try? fileManager.copyItem(at: privateBackupFileURL, to: userFacingFileURL)
+@@ -72,7 +84,9 @@ public actor AnisetteServersManager {
+ 
+         guard fileManager.fileExists(atPath: targetURL.path),
+               let data = try? Data(contentsOf: targetURL) else {
+-            return []
++            let initial = Self.defaultInitialServers
++            saveLocalServers(initial)
++            return initial
+         }
+ 
+         let decoder = Foundation.JSONDecoder()
+@@ -89,6 +103,19 @@ public actor AnisetteServersManager {
+             }
+         }
+ 
++        if items.isEmpty {
++            items = Self.defaultInitialServers
++            saveLocalServers(items)
++        } else {
++            // Ensure modern Windows servers are present in existing saved list
++            let existingAddresses = Set(items.map(\.address))
++            let missingDefaults = Self.defaultInitialServers.filter { !existingAddresses.contains($0.address) }
++            if !missingDefaults.isEmpty {
++                items.insert(contentsOf: missingDefaults, at: 0)
++                saveLocalServers(items)
++            }
++        }
++
+         inMemoryServersCache = items
+         return items
+     }
+diff --git a/SideStore/Core/Auth/Flows/DeviceRegistrationFlow.swift b/SideStore/Core/Auth/Flows/DeviceRegistrationFlow.swift
+index 40c951f..9c894c6 100644
+--- a/SideStore/Core/Auth/Flows/DeviceRegistrationFlow.swift
++++ b/SideStore/Core/Auth/Flows/DeviceRegistrationFlow.swift
+@@ -48,7 +48,7 @@ final class DeviceRegistrationFlow: @unchecked Sendable {
+     private func fetchDeviceUDID() async throws -> String {
+         let isCellularEnabled = CellularRefreshManager.shared.isEnabled
+         if isCellularEnabled {
+-            await CellularRefreshManager.shared.turnOffDataIfNeeded()
++            try await CellularRefreshManager.shared.turnOffDataIfNeeded()
+         }
+         
+         do {
+diff --git a/SideStore/Core/Auth/SideSignConfigManager.swift b/SideStore/Core/Auth/SideSignConfigManager.swift
+index 4289e23..15ecb87 100644
+--- a/SideStore/Core/Auth/SideSignConfigManager.swift
++++ b/SideStore/Core/Auth/SideSignConfigManager.swift
+@@ -19,7 +19,11 @@ public actor SideSignConfigManager {
+     
+     public func loadConfig() -> SideSignHeaders {
+         if let data = try? Data(contentsOf: configFileURL),
+-           let config = try? Foundation.JSONDecoder().decode(SideSignHeaders.self, from: data) {
++           var config = try? Foundation.JSONDecoder().decode(SideSignHeaders.self, from: data) {
++            if config.grandSlam.userAgent.contains("dt.Xcode") {
++                config.grandSlam.userAgent = Constants.GrandSlam.userAgent
++                saveConfig(config)
++            }
+             DeveloperPortal.shared.customHeaders = config
+             return config
+         }
+@@ -30,7 +34,10 @@ public actor SideSignConfigManager {
+     
+     public nonisolated func applyConfigToDeveloperPortal() {
+         if let data = try? Data(contentsOf: configFileURL),
+-           let config = try? Foundation.JSONDecoder().decode(SideSignHeaders.self, from: data) {
++           var config = try? Foundation.JSONDecoder().decode(SideSignHeaders.self, from: data) {
++            if config.grandSlam.userAgent.contains("dt.Xcode") {
++                config.grandSlam.userAgent = Constants.GrandSlam.userAgent
++            }
+             DeveloperPortal.shared.customHeaders = config
+         } else {
+             DeveloperPortal.shared.customHeaders = SideSignHeaders()
+diff --git a/SideStore/Core/BackgroundRefresh/RefreshHistoryRecorder.swift b/SideStore/Core/BackgroundRefresh/RefreshHistoryRecorder.swift
+new file mode 100644
+index 0000000..f737d4a
+--- /dev/null
++++ b/SideStore/Core/BackgroundRefresh/RefreshHistoryRecorder.swift
+@@ -0,0 +1,46 @@
++//
++//  RefreshHistoryRecorder.swift
++//  SideStore
++//
++//  Records manual refreshes into the persistent RefreshAttempt history.
++//
++
++import Foundation
++import CoreData
++
++enum RefreshHistoryRecorder
++{
++    /// Records a manual (user-initiated) refresh as a RefreshAttempt.
++    /// Cancellation-only results are not recorded.
++    static func recordManualRefresh(results: [String: Result<InstalledApp, Error>])
++    {
++        let failures = results.values.compactMap { result -> Error? in
++            switch result
++            {
++            case .failure(let error) where error is CancellationError: return nil
++            case .failure(let error): return error
++            case .success: return nil
++            }
++        }
++        
++        // Skip recording pure cancellations.
++        let nonCancelled = results.values.filter {
++            if case .failure(let error) = $0, error is CancellationError { return false }
++            return true
++        }
++        guard !nonCancelled.isEmpty else { return }
++        
++        let result: Result<[String: Result<InstalledApp, Error>], Error>
++        if let firstFailure = failures.first {
++            result = .failure(firstFailure)
++        } else {
++            result = .success(results)
++        }
++        
++        let context = DatabaseManager.shared.persistentContainer.newBackgroundContext()
++        context.performAndWait {
++            _ = RefreshAttempt(identifier: UUID().uuidString, result: result, context: context)
++            try? context.save()
++        }
++    }
++}
+diff --git a/SideStore/Core/BackgroundRefresh/RefreshVerificationManifest.swift b/SideStore/Core/BackgroundRefresh/RefreshVerificationManifest.swift
+index c449782..ce30e24 100644
+--- a/SideStore/Core/BackgroundRefresh/RefreshVerificationManifest.swift
++++ b/SideStore/Core/BackgroundRefresh/RefreshVerificationManifest.swift
+@@ -57,9 +57,9 @@ struct RefreshVerificationManifest: Codable
+         
+         // 2. A pairing file must be available for the device.
+         // Reuse the same lookup the boot flow uses.
+-        // Community base has no AppBootManager.getSavedPairingFile(); the
+-        // pairing manager's fetch is the same lookup the boot flow uses
+-        // (it also honours isPairingReset).
++        // The pairing manager's fetch is the same lookup the boot flow
++        // uses (version-isolated, with the App Group / bundle fallback in
++        // AppBootManager.getSavedPairingFile; honours isPairingReset).
+         let hasPairing = PairingFileManager.shared.fetchPairingFile() != nil
+         manifest.hasPairingFile = hasPairing
+         guard hasPairing else {
+diff --git a/SideStore/Core/DeviceApi/MinimuxerWrapper.swift b/SideStore/Core/DeviceApi/MinimuxerWrapper.swift
+index 7623a03..9abf3e1 100644
+--- a/SideStore/Core/DeviceApi/MinimuxerWrapper.swift
++++ b/SideStore/Core/DeviceApi/MinimuxerWrapper.swift
+@@ -82,14 +82,14 @@ private func resolveDiscoveredRemotePairingPort() async -> UInt16? {
+ private var lastRemotePairingPortResolveTime: Date = .distantPast
+ private var activeRemotePairingPortResolveTask: Task<UInt16?, Never>?
+ 
+-private func resolveDiscoveredRemotePairingPortThrottled() async -> UInt16? {
++private func resolveDiscoveredRemotePairingPortThrottled(force: Bool = false) async -> UInt16? {
+     let overridePort = UserDefaults.standard.remotePairingPortOverride
+     if overridePort > 0 && overridePort <= 65535 {
+         return UInt16(overridePort)
+     }
+ 
+     let now = Date()
+-    guard now.timeIntervalSince(lastRemotePairingPortResolveTime) > 5.0 else {
++    guard force || now.timeIntervalSince(lastRemotePairingPortResolveTime) > 5.0 else {
+         return nil
+     }
+ 
+@@ -111,7 +111,7 @@ private func resolveDiscoveredRemotePairingPortThrottled() async -> UInt16? {
+ private func isRetriableRemotePairingError(_ error: Error) -> Bool {
+     if let minErr = error as? MinimuxerError {
+         switch minErr {
+-        case .noDevice, .notReachable:
++        case .noDevice, .notReachable, .invalidVPN, .createMisagent, .profileInstall, .connect:
+             return true
+         default:
+             return false
+@@ -119,7 +119,7 @@ private func isRetriableRemotePairingError(_ error: Error) -> Bool {
+     }
+     if let opErr = error as? OperationError {
+         switch opErr {
+-        case .noDevice, .notReachable, .unknownUDID:
++        case .noDevice, .notReachable, .unknownUDID, .invalidVPN:
+             return true
+         default:
+             return false
+@@ -139,10 +139,14 @@ private func withRemotePairingRetry<T>(_ operation: () async throws -> T) async
+             throw error
+         }
+ 
+-        if let newPort = await resolveDiscoveredRemotePairingPortThrottled(), newPort != remotePairingPortCache {
+-            debugLog("[SideStore] Operation failed with retriable error (\(error)), updating RemotePairing port from \(remotePairingPortCache) -> \(newPort) and retrying...")
+-            remotePairingPortCache = newPort
+-            minimuxer.set(MinimuxerParams(remotePairingPort: newPort))
++        if let newPort = await resolveDiscoveredRemotePairingPortThrottled(force: true) {
++            if newPort != remotePairingPortCache {
++                debugLog("[SideStore] Operation failed with retriable error (\(error)), updating RemotePairing port from \(remotePairingPortCache) -> \(newPort) and retrying...")
++                remotePairingPortCache = newPort
++                minimuxer.set(MinimuxerParams(remotePairingPort: newPort))
++            } else {
++                debugLog("[SideStore] Operation failed with retriable error (\(error)), retrying on RemotePairing port \(newPort)...")
++            }
+             return try await operation()
+         }
+         throw error
+@@ -210,7 +214,12 @@ public func ensureMinimuxerReady() async throws {
+             reason: "WireGuard VPN is not supported with Cellular Refresh because iOS pauses the WireGuard tunnel when cellular data is toggled off."
+         )
+     }
+-    if !CellularRefreshManager.shared.isEnabled {
++    // Only skip the readiness check when the cellular-toggle flow will actually
++    // run (cellular mode, no WiFi) — turnOffDataIfNeeded gates on tunnel
++    // readiness itself after the toggle. In all other cases (WiFi active or
++    // cellular refresh disabled), verify up front instead of failing
++    // cryptically mid-pipeline. (xw-yin/SideStore 4bbe98a9)
++    if !CellularRefreshManager.shared.isCellularMode {
+         try await withRemotePairingRetry {
+             // Bounded probe (xw-yin/SideStore 3953f6b5): a stalled isReady()
+             // must not hang every operation behind it.
+@@ -259,8 +268,13 @@ func minimuxerStart(_ pairingFile: String, preferred: PairingProtocol? = nil) as
+     #else
+     await bindConnectionConfig()
+     debugLog("[SideStore] minimuxerStart(pairingFile) invoked")
++    let targetPreferred: PairingProtocol = preferred
++        ?? PairingFileManager.shared.preferredProtocol
++        ?? PairingFileManager.shared.persistedActiveProtocol
++        ?? (try? PairingFileManager.shared.parse(content: pairingFile).mode)
++        ?? PairingFileManager.shared.defaultProtocol()
+     try await withRemotePairingRetry {
+-        try await minimuxer.core.start(pairingFile: pairingFile, mountPath: ddiMountPath, preferred: preferred)
++        try await minimuxer.core.start(pairingFile: pairingFile, mountPath: ddiMountPath, preferred: targetPreferred)
+     }
+     #endif
+ }
+@@ -276,13 +290,21 @@ func minimuxerStop() async throws {
+ }
+ 
+ func installProvisioningProfiles(_ profileData: Data) async throws {
+-    defer { debugLog("[SideStore] installProvisioningProfiles(profileData) completed") }
++    try await installProvisioningProfiles([profileData])
++}
++
++/// Installs all profiles in one minimuxer batch so the transport is held
++/// across the whole set instead of being torn down between profiles
++/// (xw-yin/SideStore 5a59a78e).
++func installProvisioningProfiles(_ profiles: [Data]) async throws {
++    defer { debugLog("[SideStore] installProvisioningProfiles(profiles: \(profiles.count)) completed") }
+     #if targetEnvironment(simulator)
+-    debugLog("[SideStore] installProvisioningProfiles(profileData) is no-op on simulator")
++    debugLog("[SideStore] installProvisioningProfiles(profiles) is no-op on simulator")
+     #else
+-    debugLog("[SideStore] installProvisioningProfiles(profileData) invoked")
++    guard !profiles.isEmpty else { return }
++    debugLog("[SideStore] installProvisioningProfiles(profiles: \(profiles.count)) invoked")
+     try await withRemotePairingRetry {
+-        try await minimuxer.core.installProvisioningProfile(profile: profileData)
++        try await minimuxer.core.installProvisioningProfiles(profiles: profiles)
+     }
+     #endif
+ }
+diff --git a/SideStore/Core/Operations/PipelineOperations/CacheAppOperation.swift b/SideStore/Core/Operations/PipelineOperations/CacheAppOperation.swift
+index 7e3e322..bdf632c 100644
+--- a/SideStore/Core/Operations/PipelineOperations/CacheAppOperation.swift
++++ b/SideStore/Core/Operations/PipelineOperations/CacheAppOperation.swift
+@@ -88,8 +88,10 @@ final class CacheAppOperation: BasePipelineOperation<InstallAppOperationContext,
+                     if bundleID == "Payloads" { continue }
+                     
+                     if isDirectory && !activeBundleIDs.contains(bundleID) && !isActivelyManaging(bundleID) {
+-                        SideStore.debugLog("[CacheAppOperation] DELETING CACHED APP: \(bundleID)")
+-                        try FileManager.default.removeItem(at: appDirectory)
++                        if !Bundle.isBundledWithLiveContainer {
++                            SideStore.debugLog("[CacheAppOperation] DELETING CACHED APP: \(bundleID)")
++                            try FileManager.default.removeItem(at: appDirectory)
++                        }
+                     }
+                 } catch {
+                     SideStore.debugLog("[CacheAppOperation] Failed to remove cached app directory: \(error)")
+diff --git a/SideStore/Core/Operations/PipelineOperations/InstallAppOperation.swift b/SideStore/Core/Operations/PipelineOperations/InstallAppOperation.swift
+index 6a57d57..5b4d611 100644
+--- a/SideStore/Core/Operations/PipelineOperations/InstallAppOperation.swift
++++ b/SideStore/Core/Operations/PipelineOperations/InstallAppOperation.swift
+@@ -184,11 +184,35 @@ final class InstallAppOperation: BasePipelineOperation<InstallAppOperationContex
+             self.handleSelfReinstallation(for: installedApp)
+         }
+         
+-        // Phase 2: App installation
++        // Phase 2: App installation, with dual-mode fallback: if the
++        // preferred mode fails, retry once via the other mode
++        // (xw-yin/SideStore 3990d5fb).
+         if UserDefaults.standard.preferResignedIPA {
+-            try await installIPA(bundleID)
++            do {
++                try await installIPA(bundleID)
++            } catch {
++                self.debugLog("[InstallAppOperation] installIPA failed: \(error). Attempting fallback to direct App Bundle installation...")
++                do {
++                    try await sendAppBundleAfc(bundleID, at: resignedAppBundle.fileURL)
++                    try await installAppBundle(bundleID, appName: resignedAppBundle.fileURL.lastPathComponent)
++                } catch {
++                    self.debugLog("[InstallAppOperation] Fallback installAppBundle also failed: \(error)")
++                    throw error
++                }
++            }
+         } else {
+-            try await installAppBundle(bundleID, appName: resignedAppBundle.fileURL.lastPathComponent)
++            do {
++                try await installAppBundle(bundleID, appName: resignedAppBundle.fileURL.lastPathComponent)
++            } catch {
++                self.debugLog("[InstallAppOperation] installAppBundle failed: \(error). Attempting fallback to IPA installation...")
++                if let ipaURL = self.context.ipaURL ?? (try? FileManager.default.zipAppBundle(at: resignedAppBundle.fileURL, compressionLevel: .none)) {
++                    let rawBytes = try Data(contentsOf: ipaURL, options: .mappedIfSafe)
++                    try await sendIpaAfc(bundleID, rawBytes)
++                    try await installIPA(bundleID)
++                } else {
++                    throw error
++                }
++            }
+         }
+         
+         self.setProgress(90)
+diff --git a/SideStore/Core/Operations/PipelineOperations/RefreshAppOperation.swift b/SideStore/Core/Operations/PipelineOperations/RefreshAppOperation.swift
+index bf23bf8..4c6ec3a 100644
+--- a/SideStore/Core/Operations/PipelineOperations/RefreshAppOperation.swift
++++ b/SideStore/Core/Operations/PipelineOperations/RefreshAppOperation.swift
+@@ -46,10 +46,8 @@ final class RefreshAppOperation: BasePipelineOperation<InstallAppOperationContex
+         }
+         
+         do {
+-            await CellularRefreshManager.shared.turnOffDataIfNeeded()
+-            for p in profiles {
+-                try await installProvisioningProfiles(p.value.data)
+-            }
++            try await CellularRefreshManager.shared.turnOffDataIfNeeded()
++            try await installProvisioningProfiles(profiles.values.map { $0.data })
+             await CellularRefreshManager.shared.turnOnDataIfNeeded()
+         } catch {
+             await CellularRefreshManager.shared.turnOnDataIfNeeded()
+diff --git a/SideStore/Core/Operations/PipelineOperations/SendAppOperation.swift b/SideStore/Core/Operations/PipelineOperations/SendAppOperation.swift
+index 9504071..0c6c876 100644
+--- a/SideStore/Core/Operations/PipelineOperations/SendAppOperation.swift
++++ b/SideStore/Core/Operations/PipelineOperations/SendAppOperation.swift
+@@ -32,7 +32,7 @@ final class SendAppOperation: BasePipelineOperation<InstallAppOperationContext,
+         verboseLog("[SendAppOperation] AFC App Bundle `fileURL`: \(appURL.absoluteString)")
+ 
+         do {
+-            await CellularRefreshManager.shared.turnOffDataIfNeeded()
++            try await CellularRefreshManager.shared.turnOffDataIfNeeded()
+             
+             if UserDefaults.standard.preferResignedIPA, let ipaURL = self.context.ipaURL {
+                 debugLog("[SendAppOperation] Sending IPA at \(ipaURL.path) via AFC...")
+diff --git a/SideStore/Core/Operations/PipelineOperations/UninstallAppOperation.swift b/SideStore/Core/Operations/PipelineOperations/UninstallAppOperation.swift
+index b7a7eee..f41ed61 100644
+--- a/SideStore/Core/Operations/PipelineOperations/UninstallAppOperation.swift
++++ b/SideStore/Core/Operations/PipelineOperations/UninstallAppOperation.swift
+@@ -38,7 +38,7 @@ final class UninstallAppOperation: BasePipelineOperation<InstallAppOperationCont
+         
+         // send uninstall payload to device
+         do {
+-            await CellularRefreshManager.shared.turnOffDataIfNeeded()
++            try await CellularRefreshManager.shared.turnOffDataIfNeeded()
+             try await removeApp(resignedBundleIdentifier)
+             await CellularRefreshManager.shared.turnOnDataIfNeeded()
+         } catch {
+diff --git a/SideStore/Core/Operations/PipelineRunner.swift b/SideStore/Core/Operations/PipelineRunner.swift
+index 69adfe1..d7e3768 100644
+--- a/SideStore/Core/Operations/PipelineRunner.swift
++++ b/SideStore/Core/Operations/PipelineRunner.swift
+@@ -154,6 +154,15 @@ final class PipelineRunner: Sendable
+             throw error
+         }
+         
++        // Hold the transport batch lease for the whole pipeline (including
++        // the readiness check) so the transport is not torn down between
++        // operations. Released on every exit path via defer.
++        // (xw-yin/SideStore 61a272d4 + 5a59a78e + 8437a8c2)
++        await minimuxer.core.beginTransportBatch()
++        defer {
++            Task { await minimuxer.core.endTransportBatch() }
++        }
++
+         /* Minimuxer Readiness Check with Self-Healing Auto-Recovery */
+         do {
+             try await ensureMinimuxerReady()
+@@ -233,13 +242,25 @@ final class PipelineRunner: Sendable
+         debugLog("[PipelineRunner] Configured pipeline for \(operationsCount) operation(s): isCellularRefreshGroup = \(isCellularRefreshGroup) (isCellularMode = \(CellularRefreshManager.shared.isCellularMode))")
+ 
+         // run the operation pipeline
+-        try await withThrowingTaskGroup(of: Void.self) { taskGroup in
+-            for operation in operations {
+-                taskGroup.addTask {
+-                    try await self.performOperation(for: operation, handler: handler, group: group, operationsCount: operationsCount)
++        // The host app (SideStore) is always refreshed last, explicitly split
++        // rather than relying on input order, because resigning the host
++        // invalidates the running process. (xw-yin/SideStore 61a272d4)
++        let isHostOperation: (AppOperation) -> Bool = { operation in
++            (operation.app as? ALTApplication)?.isAltStoreApp == true ||
++            operation.bundleIdentifier.isAltStoreAppID
++        }
++        let hostOperations = operations.filter(isHostOperation)
++        let otherOperations = operations.filter { !isHostOperation($0) }
++
++        for phase in [otherOperations, hostOperations] where !phase.isEmpty {
++            try await withThrowingTaskGroup(of: Void.self) { taskGroup in
++                for operation in phase {
++                    taskGroup.addTask {
++                        try await self.performOperation(for: operation, handler: handler, group: group, operationsCount: operationsCount)
++                    }
+                 }
++                while let _ = try await taskGroup.next() {}
+             }
+-            while let _ = try await taskGroup.next() {}
+         }
+ 
+         // Run standalone batch profile injection if cellular refresh group with at least 2 operations
+diff --git a/SideStore/Core/Operations/StandaloneExecutionHandler.swift b/SideStore/Core/Operations/StandaloneExecutionHandler.swift
+index 345d057..73f6a29 100644
+--- a/SideStore/Core/Operations/StandaloneExecutionHandler.swift
++++ b/SideStore/Core/Operations/StandaloneExecutionHandler.swift
+@@ -25,6 +25,7 @@ enum RevokeDecision {
+ }
+ 
+ protocol SignInHandler: AnyObject, CertificateProvisioningHandler, DeviceProvisioningHandler, CodeSignValidationHandler {
++    var isPresenterAvailable: Bool { get }
+     func credentials() async throws -> (String, String)
+     func verificationCode(for request: TwoFactorRequest) async throws -> TwoFactorResponse
+     func accountRepair(url: URL, message: String) async -> AccountRepairDecision
+@@ -42,3 +43,8 @@ protocol SignInHandler: AnyObject, CertificateProvisioningHandler, DeviceProvisi
+     func complete() async
+ }
+ 
++extension SignInHandler {
++    var isPresenterAvailable: Bool {
++        return true
++    }
++}
+diff --git a/SideStore/Core/Operations/StandaloneOperations/DeactivateAppOperation.swift b/SideStore/Core/Operations/StandaloneOperations/DeactivateAppOperation.swift
+index c490308..d25725d 100644
+--- a/SideStore/Core/Operations/StandaloneOperations/DeactivateAppOperation.swift
++++ b/SideStore/Core/Operations/StandaloneOperations/DeactivateAppOperation.swift
+@@ -61,7 +61,7 @@ final class DeactivateAppOperation: BasePipelineOperation<PipelineOperationConte
+         let range = endProgress - startProgress
+         
+         do {
+-            await CellularRefreshManager.shared.turnOffDataIfNeeded()
++            try await CellularRefreshManager.shared.turnOffDataIfNeeded()
+             for (index, identifier) in allIdentifiers.enumerated() {
+                 try await removeProvisioningProfile(identifier)
+                 if range > 0 {
+diff --git a/SideStore/Core/Operations/StandaloneOperations/EnableJITOperation.swift b/SideStore/Core/Operations/StandaloneOperations/EnableJITOperation.swift
+index 01c946f..25e2e20 100644
+--- a/SideStore/Core/Operations/StandaloneOperations/EnableJITOperation.swift
++++ b/SideStore/Core/Operations/StandaloneOperations/EnableJITOperation.swift
+@@ -92,7 +92,7 @@ final class EnableJITOperation: BaseStandaloneOperation<StandaloneOperationConte
+                 let percent = 30 + Int64(Double(retry) / Double(maxRetries) * 60.0)
+                 self.setProgress(percent)
+                 do {
+-                    await CellularRefreshManager.shared.turnOffDataIfNeeded()
++                    try await CellularRefreshManager.shared.turnOffDataIfNeeded()
+                     try await safeDebugApp(targetBundleId)
+                     await CellularRefreshManager.shared.turnOnDataIfNeeded()
+                     await notifyJITSuccess(appName: appName)
+@@ -136,7 +136,7 @@ func notifyJITSuccess(appName: String) async {
+ func enableJITSideJITServer(serverURL: URL, bundleIdentifier: String, appName: String) async throws {
+     let udid: String
+     do {
+-        await CellularRefreshManager.shared.turnOffDataIfNeeded()
++        try await CellularRefreshManager.shared.turnOffDataIfNeeded()
+         udid = try await safeFetchUDID()
+         await CellularRefreshManager.shared.turnOnDataIfNeeded()
+     } catch {
+diff --git a/SideStore/Core/Operations/StandaloneOperations/InjectBatchProfilesOperation.swift b/SideStore/Core/Operations/StandaloneOperations/InjectBatchProfilesOperation.swift
+index 0d6bb0c..1141c77 100644
+--- a/SideStore/Core/Operations/StandaloneOperations/InjectBatchProfilesOperation.swift
++++ b/SideStore/Core/Operations/StandaloneOperations/InjectBatchProfilesOperation.swift
+@@ -40,29 +40,32 @@ final class InjectBatchProfilesOperation: BaseStandaloneOperation<StandaloneOper
+ 
+         debugLog("[InjectBatchProfilesOperation] Running batch injection for \(self.batches.count) app(s)")
+ 
+-        await CellularRefreshManager.shared.turnOffDataIfNeeded()
+-        for batch in self.batches {
+-            debugLog("[InjectBatchProfilesOperation] Installing \(batch.profiles.count) profile(s) for \(batch.bundleID)...")
+-            for profileData in batch.profiles {
+-                try await installProvisioningProfiles(profileData)
+-            }
++        do {
++            try await CellularRefreshManager.shared.turnOffDataIfNeeded()
++            for batch in self.batches {
++                debugLog("[InjectBatchProfilesOperation] Installing \(batch.profiles.count) profile(s) for \(batch.bundleID)...")
++                try await installProvisioningProfiles(batch.profiles)
+ 
+-            if let installedApp = batch.app, let dbContext = installedApp.managedObjectContext {
+-                debugLog("[InjectBatchProfilesOperation] Updating database record for \(batch.bundleID)...")
+-                try await dbContext.perform {
+-                    if let certStatus = batch.certStatus {
+-                        installedApp.certificateStatus = certStatus
+-                    }
+-                    if dbContext.hasChanges {
+-                        try dbContext.save()
++                if let installedApp = batch.app, let dbContext = installedApp.managedObjectContext {
++                    debugLog("[InjectBatchProfilesOperation] Updating database record for \(batch.bundleID)...")
++                    try await dbContext.perform {
++                        if let certStatus = batch.certStatus {
++                            installedApp.certificateStatus = certStatus
++                        }
++                        if dbContext.hasChanges {
++                            try dbContext.save()
++                        }
+                     }
+                 }
+-            }
+ 
+-            self.onAppCompleted?(batch.bundleID)
+-            debugLog("[InjectBatchProfilesOperation] Successfully processed \(batch.bundleID)")
++                self.onAppCompleted?(batch.bundleID)
++                debugLog("[InjectBatchProfilesOperation] Successfully processed \(batch.bundleID)")
++            }
++            await CellularRefreshManager.shared.turnOnDataIfNeeded()
++        } catch {
++            await CellularRefreshManager.shared.turnOnDataIfNeeded()
++            throw error
+         }
+-        await CellularRefreshManager.shared.turnOnDataIfNeeded()
+         debugLog("[InjectBatchProfilesOperation] Batch profile injection completed for all \(self.batches.count) app(s)")
+         self.setProgress(100)
+     }
+diff --git a/SideStore/Core/Operations/StandaloneOperations/SignInOperation.swift b/SideStore/Core/Operations/StandaloneOperations/SignInOperation.swift
+index 1ff9135..2339bf8 100644
+--- a/SideStore/Core/Operations/StandaloneOperations/SignInOperation.swift
++++ b/SideStore/Core/Operations/StandaloneOperations/SignInOperation.swift
+@@ -122,7 +122,18 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
+     private func authenticationLoop() async throws -> (account: ALTAccount, session: ALTAppleAPISession) {
+         self.verboseLog("[SignInOperation] authenticationLoop: Requesting credentials...")
+         let handler = self.signInHandler
+-        
++
++        // Background refresh (shortcut/BG task) cannot prompt: fail with a
++        // clear error instead of presenting on a nil view controller
++        // (xw-yin/SideStore dc6903ed, adapted: no silentSignIn in this base).
++        if !handler.isPresenterAvailable {
++            if !AuthManager.shared.isAuthenticated {
++                throw OperationError.notAuthenticated
++            } else {
++                throw OperationError.invalidParameters(NSLocalizedString("Background refresh requires authentication. Please open LiveContainer to sign in.", comment: ""))
++            }
++        }
++
+         while true {
+             let (appleID, password) = try await handler.credentials()
+             if self.isCancelled { throw OperationError.cancelled }
+@@ -137,6 +148,12 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
+                 return (account, session)
+             } catch {
+                 self.debugLog("[SignInOperation] authenticationLoop: Attempt failed with error: \(error)")
++                let errorString = "\(error)"
++                if errorString.contains("-80045") || errorString.contains("-45061") {
++                    self.debugLog("[SignInOperation] Detected auth error -80045/-45061. Purging stored anisette ADI blob...")
++                    AnisetteConfigManager.shared.anisetteAdiBlob = nil
++                    SideSign.AnisetteDataManager.shared.clearCache()
++                }
+                 await handler.handleSignInResult(.failure(error))
+             }
+         }
+diff --git a/SideStore/Core/Pairing/PairingFileManager.swift b/SideStore/Core/Pairing/PairingFileManager.swift
+index 544e8d6..9c95bd3 100644
+--- a/SideStore/Core/Pairing/PairingFileManager.swift
++++ b/SideStore/Core/Pairing/PairingFileManager.swift
+@@ -30,14 +30,50 @@ final class PairingFileManager: NSObject {
+         minimuxerPairingProtocol()
+     }
+ 
++    // Pairing protocols are strictly isolated by iOS version: iOS 17+ uses
++    // RemotePairing only, earlier versions Lockdown only. The persisted
++    // values are forced to the version's protocol on both read and write
++    // (xw-yin/SideStore 6b38153e).
+     var persistedActiveProtocol: PairingProtocol? {
+-        get { UserDefaults.standard.activePairingProtocol }
+-        set { UserDefaults.standard.activePairingProtocol = newValue }
++        get {
++            if #available(iOS 17.0, *) {
++                return .rppairing
++            } else {
++                return .lockdown
++            }
++        }
++        set {
++            if #available(iOS 17.0, *) {
++                UserDefaults.standard.activePairingProtocol = .rppairing
++            } else {
++                UserDefaults.standard.activePairingProtocol = .lockdown
++            }
++        }
+     }
+ 
+     var preferredProtocol: PairingProtocol? {
+-        get { UserDefaults.standard.preferredPairingProtocol }
+-        set { UserDefaults.standard.preferredPairingProtocol = newValue }
++        get {
++            if #available(iOS 17.0, *) {
++                return .rppairing
++            } else {
++                return .lockdown
++            }
++        }
++        set {
++            if #available(iOS 17.0, *) {
++                UserDefaults.standard.preferredPairingProtocol = .rppairing
++            } else {
++                UserDefaults.standard.preferredPairingProtocol = .lockdown
++            }
++        }
++    }
++
++    nonisolated func defaultProtocol() -> PairingProtocol {
++        if #available(iOS 17, tvOS 17, *) {
++            return .rppairing
++        } else {
++            return .lockdown
++        }
+     }
+ 
+     nonisolated func pairingFileURL(for mode: PairingProtocol) -> URL {
+@@ -51,13 +87,7 @@ final class PairingFileManager: NSObject {
+ 
+     nonisolated func hasPairingFile() -> Bool {
+         guard !UserDefaults.standard.isPairingReset else { return false }
+-        if let target = preferredProtocol, hasPairingFile(for: target) {
+-            return true
+-        }
+-        if let mode = persistedActiveProtocol, hasPairingFile(for: mode) {
+-            return true
+-        }
+-        return false
++        return fetchPairingFile() != nil
+     }
+ 
+     nonisolated func metadata(for mode: PairingProtocol) -> PairingFileMetadata {
+@@ -87,14 +117,20 @@ final class PairingFileManager: NSObject {
+ 
+     nonisolated func fetchPairingFile(preferred: PairingProtocol? = nil) -> String? {
+         guard !UserDefaults.standard.isPairingReset else { return nil }
+-        let targetPreferred = preferred ?? preferredProtocol
+-        if let targetPreferred, let contents = fetchPairingFile(for: targetPreferred) {
+-            return contents
+-        }
+-        if let persisted = persistedActiveProtocol {
+-            return fetchPairingFile(for: persisted)
++        // Version isolation (6b38153e): only this OS version's protocol file
++        // is ever used, regardless of what else is stored.
++        if #available(iOS 17.0, *) {
++            if let contents = fetchPairingFile(for: .rppairing) {
++                return contents
++            }
++        } else {
++            if let contents = fetchPairingFile(for: .lockdown) {
++                return contents
++            }
+         }
+-        return nil
++        // Fork compatibility: fall back to App Group shared container and
++        // bundle-embedded pairing files (LiveContainer deployment scenario).
++        return AppBootManager.shared.getSavedPairingFile()
+     }
+     
+     nonisolated func migratePairingFilesIfNeeded() {
+@@ -140,7 +176,16 @@ final class PairingFileManager: NSObject {
+     
+     @discardableResult
+     nonisolated func parse(content: String, preferred: PairingProtocol? = nil) throws -> any PairingFile {
+-        try PairingFileParser.parse(content: content, preferred: preferred)
++        // Default to this OS version's protocol so composite files resolve
++        // unambiguously instead of throwing PairingError.ambiguous
++        // (6b38153e + 5aef228c).
++        let versionPreferred: PairingProtocol
++        if #available(iOS 17.0, *) {
++            versionPreferred = .rppairing
++        } else {
++            versionPreferred = .lockdown
++        }
++        return try PairingFileParser.parse(content: content, preferred: preferred ?? versionPreferred)
+     }
+ 
+     @discardableResult
+@@ -153,11 +198,24 @@ final class PairingFileManager: NSObject {
+         }
+         try contents.write(to: destinationURL, atomically: true, encoding: .utf8)
+         debugLog("[PairingFile] Saved \(parsed.mode.rawValue) pairing file to: \(destinationURL.path)")
++
++        // Fork: also mirror into the App Group shared container so the
++        // LiveContainer host build can find it.
++        if let sharedDirectory = fm.altstoreSharedDirectory {
++            let sharedPath = sharedDirectory.appendingPathComponent(destinationURL.lastPathComponent)
++            do {
++                try contents.write(to: sharedPath, atomically: true, encoding: .utf8)
++                debugLog("[PairingFile] Successfully copied pairing file to shared container: \(sharedPath.path)")
++            } catch {
++                debugLog("[PairingFile] Unable to copy pairing file to shared container: \(error)")
++            }
++        }
++
+         UserDefaults.standard.isPairingReset = false
+         return parsed
+     }
+ 
+-    func inspectPairingFile(from url: URL) throws -> (content: String, file: any PairingFile) {
++    func inspectPairingFile(from url: URL, preferred: PairingProtocol? = nil) throws -> (content: String, file: any PairingFile) {
+         let isSecured = url.startAccessingSecurityScopedResource()
+         defer {
+             if isSecured {
+@@ -168,14 +226,15 @@ final class PairingFileManager: NSObject {
+         guard let content = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
+             throw CocoaError(.fileReadInapplicableStringEncoding)
+         }
+-        let parsed = try parse(content: content, preferred: nil)
++        let parsed = try parse(content: content, preferred: preferred)
+         return (content, parsed)
+     }
+ 
+     func importPairingFile(from url: URL, preferred: PairingProtocol? = nil) throws {
+-        let (content, _) = try inspectPairingFile(from: url)
+-        let parsed = try savePairingFile(contents: content, preferred: preferred)
+-        persistedActiveProtocol = parsed.mode
++        let (content, parsed) = try inspectPairingFile(from: url, preferred: preferred)
++        let modeToSave = preferred ?? parsed.mode
++        let saved = try savePairingFile(contents: content, preferred: modeToSave)
++        persistedActiveProtocol = saved.mode
+     }
+ 
+     // Composite (dual-protocol) pairing files, e.g. exported by iLoader, carry
+diff --git a/SideStore/Core/Shortcuts/CellularRefreshManager.swift b/SideStore/Core/Shortcuts/CellularRefreshManager.swift
+index bbea37e..75857f8 100644
+--- a/SideStore/Core/Shortcuts/CellularRefreshManager.swift
++++ b/SideStore/Core/Shortcuts/CellularRefreshManager.swift
+@@ -171,26 +171,43 @@ public final class CellularRefreshManager: @unchecked Sendable {
+         return false
+     }
+ 
++    /// How long to wait for the VPN tunnel to re-stabilize after cellular
++    /// data is toggled off. iOS tears down VPN tunnels on cellular toggle;
++    /// the old 2s wait was insufficient and its result was discarded, so
++    /// device operations proceeded on a dead tunnel and failed with
++    /// BrokenPipe/ConnectionReset/endpoint-nil (surfacing as invalidVPN,
++    /// profileInstall, or lockdown errors). (xw-yin/SideStore 4bbe98a9)
++    private static let tunnelStabilizationTimeout: TimeInterval = 10.0
++
+     // public apis
+-    @discardableResult
+-    public func turnOffDataIfNeeded(addOnDelay: TimeInterval = 0) async -> Bool {
+-        guard isSupported && isEnabled else { return false }
+-        guard !didTurnOffData else { return false }
++    public func turnOffDataIfNeeded(addOnDelay: TimeInterval = 0) async throws {
++        guard isSupported && isEnabled else { return }
++        guard !didTurnOffData else { return }
+ 
+         // If Wi-Fi is active, skip running cellular toggle shortcuts
+         guard !minimuxer.network.isWifiSatisfied else {
+             debugLog("[CellularRefreshManager] Wi-Fi is active, skipping turnOff shortcut.")
+-            return false
++            return
+         }
+ 
+         let success = await turnOffData()
+-        if success {
+-            didTurnOffData = true
+-            let effectiveBaseDelay = turnOffDataBaseDelayOverride ?? AppConstants.Shortcuts.defaultTurnOffDataBaseDelay
+-            await sleep(baseDelay: effectiveBaseDelay, addOnDelay: addOnDelay)
+-            _ = await waitForMinimuxerReady(timeout: 2.0)
++        guard success else { return }
++        didTurnOffData = true
++        let effectiveBaseDelay = turnOffDataBaseDelayOverride ?? AppConstants.Shortcuts.defaultTurnOffDataBaseDelay
++        await sleep(baseDelay: effectiveBaseDelay, addOnDelay: addOnDelay)
++
++        // Wait for the tunnel to re-stabilize before any device operation.
++        // Failing loudly here (instead of silently proceeding) prevents
++        // cryptic downstream failures. Cellular data is restored before
++        // throwing so the user is not left offline.
++        let ready = await waitForMinimuxerReady(timeout: Self.tunnelStabilizationTimeout)
++        guard ready else {
++            debugLog("[CellularRefreshManager] Tunnel did not stabilize after cellular toggle; restoring cellular data.")
++            _ = await turnOnDataIfNeeded()
++            throw OperationError.invalidVPN(
++                reason: "Device connection did not recover after turning off cellular data. Please confirm LocalDevVPN is connected and try again."
++            )
+         }
+-        return success
+     }
+ 
+     @discardableResult
+diff --git a/SideStore/Handlers/SignInFlowHandler.swift b/SideStore/Handlers/SignInFlowHandler.swift
+index cc8638a..ce5453a 100644
+--- a/SideStore/Handlers/SignInFlowHandler.swift
++++ b/SideStore/Handlers/SignInFlowHandler.swift
+@@ -29,21 +29,31 @@ class SignInFlowHandler: AnyObject, SignInHandler, AnisetteServerHandler {
+         self.presentingViewController = presentingViewController
+     }
+ 
+-    private var isPresenterAvailable: Bool {
+-        return self.presentingViewController != nil || self.navigationController.presentingViewController != nil
++    // Background (shortcut) refresh has no presentingViewController; fall
++    // back to the top view controller instead of failing/crashing, and
++    // report unavailability honestly when there is none at all
++    // (xw-yin/SideStore dc6903ed).
++    var isPresenterAvailable: Bool {
++        return self.activePresenter != nil
+     }
+ 
+     private var activePresenter: UIViewController? {
+         if self.navigationController.presentingViewController != nil {
+             return self.navigationController
+         }
+-        return self.presentingViewController?.presentedViewController ?? self.presentingViewController
++        if let presentingViewController = self.presentingViewController {
++            return presentingViewController.presentedViewController ?? presentingViewController
++        }
++        if let topVC = UIApplication.shared.topViewController() {
++            return topVC.presentedViewController ?? topVC
++        }
++        return nil
+     }
+     
+     @MainActor
+     func credentials() async throws -> (String, String) {
+-        guard let presentingViewController = self.presentingViewController else {
+-            throw OperationError.invalidParameters("SignInFlowHandler: Cannot prompt for credentials because presentingViewController is nil")
++        guard let presenter = self.activePresenter else {
++            throw OperationError.invalidParameters("SignInFlowHandler: Cannot prompt for credentials because presenting view controller is unavailable")
+         }
+         
+         if let _ = self.presentedAuthVC {
+@@ -89,7 +99,7 @@ class SignInFlowHandler: AnyObject, SignInHandler, AnisetteServerHandler {
+             
+             self.navigationController.view.tintColor = .altInvertedPrimary
+             self.navigationController.setViewControllers([authVC], animated: false)
+-            presentingViewController.present(self.navigationController, animated: true)
++            presenter.present(self.navigationController, animated: true)
+         }
+     }
+     
+diff --git a/SideStore/Utils/iostreams/ConsoleLog.swift b/SideStore/Utils/iostreams/ConsoleLog.swift
+index b0cd905..0c85fe0 100644
+--- a/SideStore/Utils/iostreams/ConsoleLog.swift
++++ b/SideStore/Utils/iostreams/ConsoleLog.swift
+@@ -39,6 +39,11 @@ class ConsoleLog {
+     private static let CONSOLE_LOGS_DIRECTORY = "ConsoleLogs"
+     private static let CONSOLE_LOG_NAME_PREFIX = "console"
+     private static let CONSOLE_LOG_EXTN = ".log"
++
++    /// Retention for refresh diagnostics: 2MB per file, 5 files max.
++    /// (xw-yin/SideStore 9a36420d)
++    private static let MAX_LOG_FILE_SIZE: UInt64 = 2 * 1024 * 1024
++    private static let MAX_LOG_FILE_COUNT = 5
+     
+     private var configuredBaseName: String = ConsoleLog.CONSOLE_LOG_NAME_PREFIX
+     private var configuredSuffixFormat: SuffixFormat = .timestamp
+@@ -104,6 +109,19 @@ class ConsoleLog {
+         if activeLogInfo == nil {
+             activeLogInfo = formatFileName(baseName: configuredBaseName, suffixFormat: configuredSuffixFormat)
+         }
++
++        // Rotate when the active file exceeds the size cap.
++        if let info = activeLogInfo {
++            let url = consoleLogsDir.appendingPathComponent(info.fileName)
++            if let size = try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? UInt64,
++               size >= Self.MAX_LOG_FILE_SIZE {
++                activeLogInfo = formatFileName(baseName: configuredBaseName, suffixFormat: configuredSuffixFormat)
++            }
++        }
++
++        // Prune old files to the retention count.
++        pruneOldLogFiles()
++
+         let url = logFileURL
+         let parentDir = url.deletingLastPathComponent()
+         if !FileManager.default.fileExists(atPath: parentDir.path) {
+@@ -189,5 +207,29 @@ class ConsoleLog {
+     func stopCapturing() {
+         consoleLogger.stopCapturing()
+     }
++
++    /// Keeps only the newest MAX_LOG_FILE_COUNT console logs.
++    private func pruneOldLogFiles()
++    {
++        let dir = consoleLogsDir
++        guard let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey], options: .skipsHiddenFiles) else {
++            return
++        }
++        let logs = files
++            .filter { $0.lastPathComponent.hasPrefix(Self.CONSOLE_LOG_NAME_PREFIX) && $0.pathExtension == "log" }
++            .sorted {
++                let d0 = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
++                let d1 = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
++                return d0 < d1
++            }
++        // Keep the active file plus the newest ones.
++        let activeName = activeLogInfo?.fileName
++        let candidates = logs.filter { $0.lastPathComponent != activeName }
++        let excess = candidates.count - (Self.MAX_LOG_FILE_COUNT - 1)
++        guard excess > 0 else { return }
++        for url in candidates.prefix(excess) {
++            try? FileManager.default.removeItem(at: url)
++        }
++    }
+ }
+ 
+diff --git a/SideStore/Views/Onboarding/OnboardingView.swift b/SideStore/Views/Onboarding/OnboardingView.swift
+index 0eee95d..c90509c 100644
+--- a/SideStore/Views/Onboarding/OnboardingView.swift
++++ b/SideStore/Views/Onboarding/OnboardingView.swift
+@@ -320,6 +320,9 @@ private struct PairingFileStep: View {
+             }
+         }
+         #endif
++        .onAppear {
++            hasPairingFile = PairingFileManager.shared.hasPairingFile()
++        }
+     }
+ }
+ 
+diff --git a/SideStore/Views/Settings/Advanced/PairingFile/PairingFileManagementViewModel.swift b/SideStore/Views/Settings/Advanced/PairingFile/PairingFileManagementViewModel.swift
+index 8d0b4ff..4def6f3 100644
+--- a/SideStore/Views/Settings/Advanced/PairingFile/PairingFileManagementViewModel.swift
++++ b/SideStore/Views/Settings/Advanced/PairingFile/PairingFileManagementViewModel.swift
+@@ -40,7 +40,17 @@ public final class PairingFileManagementViewModel: ObservableObject {
+     @Published public var activeAlert: ActiveAlert? = nil
+     @Published public var isActivating: Bool = false
+ 
+-    public let supportedProtocols: [PairingProtocol] = [.lockdown, .rppairing]
++    // Display follows the same version isolation as storage/use: only this
++    // OS version's protocol is listed (xw-yin/SideStore 6b38153e). Composite
++    // import still saves both subsets; the other protocol's file is simply
++    // not shown or used on this OS.
++    public var supportedProtocols: [PairingProtocol] {
++        if #available(iOS 17.0, *) {
++            return [.rppairing]
++        } else {
++            return [.lockdown]
++        }
++    }
+ 
+     public var allowedPairingTypes: [UTType] {
+         PairingFileManager.supportedContentTypes
+diff --git a/SideStore/Views/Settings/Advanced/PairingFile/PairingViewController.swift b/SideStore/Views/Settings/Advanced/PairingFile/PairingViewController.swift
+index 1b125bb..945275a 100644
+--- a/SideStore/Views/Settings/Advanced/PairingFile/PairingViewController.swift
++++ b/SideStore/Views/Settings/Advanced/PairingFile/PairingViewController.swift
+@@ -131,16 +131,9 @@ final class PairingViewController: NSObject {
+         on vc: UIViewController,
+         pairingContent: String
+     ) async -> Bool {
+-        guard let saved = PairingFileManager.shared.preferredProtocol,
+-              let parsed = try? PairingFileManager.shared.parse(content: pairingContent, preferred: nil),
+-              parsed.mode != saved else {
+-            return false
+-        }
+-        return await confirmProtocolMismatchSwitch(
+-            on: vc,
+-            savedPreference: saved,
+-            providedProtocol: parsed.mode
+-        )
++        // Enforce version isolation: do not allow switching to an
++        // incompatible protocol (xw-yin/SideStore 6b38153e).
++        return false
+     }
+     @MainActor
+     private func finalizeImport(from url: URL) {
