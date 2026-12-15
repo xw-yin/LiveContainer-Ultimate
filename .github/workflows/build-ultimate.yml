@@ -2,15 +2,6 @@ name: Build LiveContainer 3.8.15 Ultimate (Ultimate & Ultimate-ThemeMod)
 
 on:
   workflow_dispatch:
-    inputs:
-      publish_release:
-        description: "Publish GitHub Release with Ultimate & Ultimate-ThemeMod IPAs"
-        type: boolean
-        default: false
-      release_tag:
-        description: "Release tag name (when publish_release is true)"
-        type: string
-        default: "v3.8.15.4-ultimate"
   push:
     branches: [main]
     paths-ignore:
@@ -289,25 +280,31 @@ jobs:
             dist/releases/LiveContainer-SideStore-3.8.15-Ultimate-ThemeMod.ipa
             dist/releases/SHA256SUMS.txt
 
-      - name: Publish GitHub Release (Optional)
-        if: inputs.publish_release == true
+      - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="${{ inputs.release_tag }}"
-          cat > dist/releases/release_notes.md <<'EOF'
-          - 内置 **StikDebug 升级至 3.3.0**（剥离 `KeepAliveWidget.appex` 保持零额外 App ID 消耗，新增 `sing-box` Scheme 与 21 种语言 408 条本地化补丁，复用三合一离线 DDI）。
-          - **设置页新增「后台保活（防杀后台）」开关**：通过 `.mixWithOthers` 静音音频会话在后台持续保活，不打断其他应用播放，切出 App 或多任务时不易被系统挂起。
-          - **LiveContainer、SideStore 与 StikDebug 统一支持 21 种界面语言**，并将 StikDebug 返回键统一为导航栏胶囊按钮。
-          - **Ultimate-ThemeMod 模块全面升级至最新优化版**：
-            - 内置 [`LCAnimeTheme v1.4.3`](https://github.com/123huaiyy/LCAnimeTheme/releases/tag/v1.4.3)：接入原版宿主长按能力（`Containers` 容器切换、打开数据文件夹、多任务/运行切换、添加到主屏幕含保存图标与创建应用剪辑、跳转原生应用设置、带钥匙串清理的卸载），同时完整保留美化版全部快捷与自定义功能，并优化空闲巡检功耗。
-            - 内置 [`LCModHub v1.6.3`](https://github.com/123huaiyy/LCModHub/releases/tag/v1.6.3)：消除弹窗关闭轮询与隐藏状态视图树遍历，进一步降低宿主前台功耗。
+          set -euo pipefail
+          SHORT_SHA="${GITHUB_SHA::7}"
+          TAG="ultimate-${SHORT_SHA}"
+          TITLE="LiveContainer Ultimate ${SHORT_SHA}"
+          cat > dist/releases/release_notes.md <<EOF
+          - 构建提交：\`${GITHUB_SHA}\`
+          - 构建 run：${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+          - Ultimate 与 Ultimate-ThemeMod 双包，校验和见 SHA256SUMS.txt。
           EOF
-          gh release delete "$TAG" --yes 2>/dev/null || true
-          gh release create "$TAG" \
-            dist/releases/LiveContainer-SideStore-3.8.15-Ultimate.ipa \
-            dist/releases/LiveContainer-SideStore-3.8.15-Ultimate-ThemeMod.ipa \
-            dist/releases/SHA256SUMS.txt \
-            --title "LiveContainer 3.8.15 Ultimate ($TAG)" \
-            --notes-file dist/releases/release_notes.md \
-            --latest
+          ASSETS=(
+            dist/releases/LiveContainer-SideStore-3.8.15-Ultimate.ipa
+            dist/releases/LiveContainer-SideStore-3.8.15-Ultimate-ThemeMod.ipa
+            dist/releases/SHA256SUMS.txt
+          )
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; refreshing assets with --clobber."
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
+          else
+            gh release create "$TAG" "${ASSETS[@]}" \
+              --title "$TITLE" \
+              --notes-file dist/releases/release_notes.md \
+              --target "$GITHUB_SHA" \
+              --latest
+          fi
