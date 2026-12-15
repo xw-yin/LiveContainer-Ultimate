@@ -1,0 +1,325 @@
+diff --git a/AltStore/Managing Apps/AppManager.swift b/AltStore/Managing Apps/AppManager.swift
+index aee68d7..c0e4db2 100644
+--- a/AltStore/Managing Apps/AppManager.swift	
++++ b/AltStore/Managing Apps/AppManager.swift	
+@@ -41,7 +41,7 @@ final class AppManager: ObservableObject, @unchecked Sendable
+     }()
+ 
+     @Published
+-    private(set) var updateSourcesResult: Result<Void, Error>? // nil == loading
++    private(set) var updateSourcesResult: Result<Void, Error>? = .success(()) // nil == loading
+     
+     @Published private var installationProgress = [String: Progress]()
+     @Published private var refreshProgress = [String: Progress]()
+@@ -385,7 +385,15 @@ final class AppManager: ObservableObject, @unchecked Sendable
+     
+     func updateAllSources(completion: @escaping (Result<Void, Error>) -> Void)
+     {
+-        self.updateSourcesResult = nil
++        // Only show the loading state when there is nothing cached to
++        // display yet; with apps already in the library, Browse keeps
++        // showing them instead of spinning on every cold start.
++        // (xw-yin/SideStore bae5b123.)
++        let context = DatabaseManager.shared.persistentContainer.viewContext
++        let hasApps = ((try? context.count(for: StoreApp.fetchRequest())) ?? 0) > 0
++        if !hasApps {
++            self.updateSourcesResult = nil
++        }
+         
+         self.fetchSources() { (result) in
+             do
+diff --git a/AltStore/My Apps/MyAppsViewController.swift b/AltStore/My Apps/MyAppsViewController.swift
+index 87fe49f..b403c88 100644
+--- a/AltStore/My Apps/MyAppsViewController.swift	
++++ b/AltStore/My Apps/MyAppsViewController.swift	
+@@ -229,7 +229,6 @@ class MyAppsViewController: UICollectionViewController
+         guard !self.isRefreshingAllApps else { return }
+         
+         Task { @MainActor [weak self] in
+-            try? await Task.sleep(nanoseconds: 600_000_000)
+             guard let self = self, !self.isRefreshingAllApps else { return }
+             self.refreshAllApps(UIBarButtonItem())
+         }
+diff --git a/SideStore/AppBootManager.swift b/SideStore/AppBootManager.swift
+index 6267f02..c7d9ea4 100644
+--- a/SideStore/AppBootManager.swift
++++ b/SideStore/AppBootManager.swift
+@@ -33,8 +33,15 @@ final class FirstResultRace<T>: @unchecked Sendable {
+ 
+ public final class AppBootManager: @unchecked Sendable {
+     public static let shared = AppBootManager()
+-    
++
++    private struct MinimuxerStartup {
++        let generation: UInt
++        let task: Task<Void, Error>
++    }
++
+     private let lock = NSLock()
++    private var minimuxerStartup: MinimuxerStartup?
++    private var minimuxerStartupGeneration: UInt = 0
+     
+     private var cachedNeedsPairingPrompt = false
+     public var needsPairingPrompt: Bool {
+@@ -96,21 +103,90 @@ public final class AppBootManager: @unchecked Sendable {
+     }
+     
+ 
++    /// Runs one minimuxer startup. `minimuxerStart` success/failure alone
++    /// drives `needsPairingPrompt`: the former post-start
++    /// `fetchUDID(forceLive: true)` live check is dropped (it serialized a
++    /// full device round-trip into every cold start); an invalid-pairing
++    /// failure still raises the pairing prompt, exactly as the fork's
++    /// startup task does via `error.isMinimuxerPairingFile`.
++    private nonisolated func runMinimuxerStartup(pairingFile: String, generation: UInt) async throws {
++        debugLog("[AppBootManager] Minimuxer startup task entered")
++        do {
++            if UserDefaults.standard.enableEMPforWireguard {
++                debugLog("[AppBootManager] Starting EMProxy before minimuxer...")
++                try await startEMProxy()
++            }
++
++            let preferred = PairingFileManager.shared.preferredProtocol
++                ?? PairingFileManager.shared.persistedActiveProtocol
++                ?? (try? PairingFileManager.shared.parse(content: pairingFile).mode)
++                ?? PairingFileManager.shared.defaultProtocol()
++            try await minimuxerStart(pairingFile, preferred: preferred)
++            lock.withLock {
++                if minimuxerStartup?.generation == generation {
++                    cachedNeedsPairingPrompt = false
++                }
++            }
++            debugLog("[AppBootManager] Minimuxer startup task completed")
++        } catch {
++            if error.isMinimuxerPairingFile {
++                needsPairingPrompt = true
++            }
++            debugLog("[AppBootManager] Minimuxer startup task failed: \(error)")
++            throw error
++        }
++    }
++
++    /// Returns the in-flight startup task, creating it on first use, so
++    /// concurrent callers (boot, pipeline, foreground recovery) share one
++    /// startup instead of racing `minimuxerStart` against itself. The
++    /// generation marker lets a waiter drop only its own cached task.
++    /// (Ported from xw-yin/SideStore's AppBootManager startup skeleton.)
++    private nonisolated func makeMinimuxerStartup(pairingFile: String) -> MinimuxerStartup {
++        lock.withLock {
++            if let startup = minimuxerStartup {
++                return startup
++            }
++
++            minimuxerStartupGeneration &+= 1
++            let generation = minimuxerStartupGeneration
++            let task = Task.detached(priority: .userInitiated) { [weak self] in
++                guard let self else { throw CancellationError() }
++                try await self.runMinimuxerStartup(pairingFile: pairingFile, generation: generation)
++            }
++            let startup = MinimuxerStartup(generation: generation, task: task)
++            minimuxerStartup = startup
++            return startup
++        }
++    }
++
+     /// Upper bound for waiting on a minimuxer startup. A startup that stalls
+     /// (e.g. the app was backgrounded mid-start and the connection died under
+-    /// it) must not wedge every later caller behind an unbounded wait.
+-    /// (Ported from xw-yin/SideStore 3953f6b5, adapted: the community base
+-    /// has no cached startup task, so the bound races the startup itself;
+-    /// on timeout the underlying start is abandoned, not cancelled, and the
+-    /// next call starts fresh.)
++    /// it) must not wedge every later caller: all operations share the cached
++    /// startup task, so an unbounded wait here silently disables refresh,
++    /// deactivate, install, etc. until the app is relaunched.
++    /// (xw-yin/SideStore 3953f6b5.)
+     private static let minimuxerStartupTimeout: TimeInterval = 30
+ 
+-    public nonisolated func startMinimuxer(pairingFile: String) async throws {
++    private nonisolated func waitForMinimuxerStartup(_ startup: MinimuxerStartup) async throws {
++        defer {
++            // Runs on success, failure, and timeout alike: once a waiter
++            // gives up, the cached startup is dropped so the next call
++            // starts fresh instead of awaiting the same (possibly stalled)
++            // task again.
++            lock.withLock {
++                guard minimuxerStartup?.generation == startup.generation else { return }
++                minimuxerStartup = nil
++            }
++        }
++        // Race instead of a task group: on timeout the startup task is
++        // abandoned, not awaited on scope exit (it may ignore cancellation
++        // while blocked in the device stack).
+         let result: Result<Void, Error> = await withCheckedContinuation { continuation in
+             let race = FirstResultRace(continuation)
+             Task.detached {
+                 do {
+-                    try await self.startMinimuxerUnbounded(pairingFile: pairingFile)
++                    try await startup.task.value
+                     race.resume(with: .success(()))
+                 } catch {
+                     race.resume(with: .failure(error))
+@@ -124,6 +200,41 @@ public final class AppBootManager: @unchecked Sendable {
+         try result.get()
+     }
+ 
++    /// Drops any cached startup task so subsequent operations start fresh.
++    public nonisolated func invalidateStalledStartup() {
++        lock.withLock {
++            minimuxerStartup = nil
++        }
++    }
++
++    public nonisolated func startMinimuxer(pairingFile: String) async throws {
++        let startup = makeMinimuxerStartup(pairingFile: pairingFile)
++        try await waitForMinimuxerStartup(startup)
++    }
++
++    /// Short-circuiting startup: a bounded (3.5s) readiness probe first,
++    /// returning immediately when minimuxer is already healthy; only a
++    /// not-ready result pays for a (shared, cached) startup. Used by the
++    /// boot sequence and PipelineRunner so a warm connection is never
++    /// restarted just because an operation began.
++    public nonisolated func ensureMinimuxerStarted() async throws {
++        #if targetEnvironment(simulator)
++        return
++        #else
++        if case .success(true) = await minimuxerReadyWithTimeout() {
++            return
++        }
++
++        guard let pairingFile = PairingFileManager.shared.fetchPairingFile() else {
++            needsPairingPrompt = true
++            throw OperationError.invalidPairingFile(reason: "No saved pairing file found")
++        }
++
++        let startup = makeMinimuxerStartup(pairingFile: pairingFile)
++        try await waitForMinimuxerStartup(startup)
++        #endif
++    }
++
+     /// Status check with a bound: `isReady()` probes the device through the
+     /// same stack a stalled startup can block, so it gets its own timeout and
+     /// reports not-reachable instead of hanging the caller. Unstructured
+@@ -190,6 +301,9 @@ public final class AppBootManager: @unchecked Sendable {
+             debugLog("[AppBootManager] recoverConnection: no saved pairing file, cannot restart minimuxer.")
+             return false
+         }
++        // A stalled cached startup must not be re-joined by the restart
++        // below; drop it so startMinimuxer creates a fresh task.
++        invalidateStalledStartup()
+         do {
+             debugLog("[AppBootManager] recoverConnection: restarting minimuxer...")
+             try? await minimuxerStop()
+@@ -203,38 +317,6 @@ public final class AppBootManager: @unchecked Sendable {
+         #endif
+     }
+ 
+-    private nonisolated func startMinimuxerUnbounded(pairingFile: String) async throws {
+-        debugLog("[AppBootManager] startMinimuxer() entered")
+-        defer { debugLog("[AppBootManager] startMinimuxer() exited") }
+-        
+-        if UserDefaults.standard.enableEMPforWireguard {
+-            debugLog("[AppBootManager] Starting EMProxy before minimuxer...")
+-            try await startEMProxy()
+-        }
+-
+-        let preferred = PairingFileManager.shared.preferredProtocol
+-            ?? PairingFileManager.shared.persistedActiveProtocol
+-            ?? (try? PairingFileManager.shared.parse(content: pairingFile).mode)
+-            ?? PairingFileManager.shared.defaultProtocol()
+-        try await minimuxerStart(pairingFile, preferred: preferred)
+-        
+-        // Validate the pairing by trying to fetch the UDID
+-        do {
+-            debugLog("[AppBootManager] startMinimuxer(): Minimuxer fetchUDID() based connection starting...")
+-            let deviceUDID = try await fetchUDID(forceLive: true)
+-            debugLog("[AppBootManager] startMinimuxer(): Minimuxer fetchUDID() based connection test SUCCEEDED. UDID: \(deviceUDID)")
+-            self.needsPairingPrompt = false
+-        } catch {
+-            if case MinimuxerError.invalidPairing = error {
+-                debugLog("[AppBootManager] startMinimuxer(): Minimuxer fetchUDID() based connection test FAILED. \(error)")
+-                self.needsPairingPrompt = true
+-                throw error
+-            } else {
+-                debugLog("[AppBootManager] startMinimuxer(): Minimuxer fetchUDID() based connection test FAILED but PAIRING FILE IS VALID. \(error)")
+-            }
+-        }
+-    }
+-    
+     @MainActor
+     public func promptForPairing(on vc: UIViewController) async {
+         var isRetry = false
+@@ -309,18 +391,26 @@ public final class AppBootManager: @unchecked Sendable {
+             debugLog("[AppBootManager] Migrating pairing files if needed...")
+             PairingFileManager.shared.migratePairingFilesIfNeeded()
+             
+-            guard let pf = PairingFileManager.shared.fetchPairingFile() else {
++            guard PairingFileManager.shared.fetchPairingFile() != nil else {
+                 #if !targetEnvironment(simulator)
+                 self.needsPairingPrompt = true
+                 #endif
+                 return
+             }
+ 
++            #if targetEnvironment(simulator)
+             do {
+-                try await self.startMinimuxer(pairingFile: pf)
++                try await self.startMinimuxer(pairingFile: "ignored-for-sim")
+             } catch {
+                 debugLog("[AppBootManager] Failed to start minimuxer: \(error)")
+             }
++            #else
++            do {
++                try await self.ensureMinimuxerStarted()
++            } catch {
++                debugLog("[AppBootManager] Failed to ensure minimuxer: \(error)")
++            }
++            #endif
+         }()
+         
+         _ = await (jitCheck, minimuxerCheck)
+diff --git a/SideStore/Core/DeviceApi/MinimuxerWrapper.swift b/SideStore/Core/DeviceApi/MinimuxerWrapper.swift
+index 9abf3e1..b1c288c 100644
+--- a/SideStore/Core/DeviceApi/MinimuxerWrapper.swift
++++ b/SideStore/Core/DeviceApi/MinimuxerWrapper.swift
+@@ -230,6 +230,19 @@ public func ensureMinimuxerReady() async throws {
+     }
+ }
+ 
++extension Error {
++    /// Whether this failure means the pairing file itself is invalid (as
++    /// opposed to the tunnel/device being unreachable), so the UI should
++    /// prompt for a new pairing file. (xw-yin/SideStore startup task.)
++    public var isMinimuxerPairingFile: Bool {
++        if let minimuxerErr = self as? MinimuxerError,
++           case .invalidPairing = minimuxerErr { return true }
++        if let operationErr = self as? OperationError,
++           case .invalidPairingFile = operationErr { return true }
++        return false
++    }
++}
++
+ extension MinimuxerError {
+     var asOperationError: OperationError {
+         switch self {
+diff --git a/SideStore/Core/Operations/PipelineRunner.swift b/SideStore/Core/Operations/PipelineRunner.swift
+index d7e3768..29c4637 100644
+--- a/SideStore/Core/Operations/PipelineRunner.swift
++++ b/SideStore/Core/Operations/PipelineRunner.swift
+@@ -165,6 +165,15 @@ final class PipelineRunner: Sendable
+ 
+         /* Minimuxer Readiness Check with Self-Healing Auto-Recovery */
+         do {
++            // Bounded-probe short-circuit: ready returns at once, otherwise
++            // a shared cached startup runs before the readiness check, so
++            // an operation tapped after backgrounding does not fail just
++            // because minimuxer was never (re)started. Skipped in cellular
++            // mode, where the data-toggle flow gates readiness itself
++            // (see ensureMinimuxerReady).
++            if !CellularRefreshManager.shared.isCellularMode {
++                try await AppBootManager.shared.ensureMinimuxerStarted()
++            }
+             try await ensureMinimuxerReady()
+         } catch {
+             // One recovery attempt before failing (xw-yin/SideStore

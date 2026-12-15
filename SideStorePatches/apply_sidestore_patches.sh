@@ -87,6 +87,22 @@ set -euo pipefail
 #      zh-Hans Localizable table (SideStorePatches/zh-Hans) actually
 #      reaches SwiftUI/UIKit strings. Stale storyboard oids from the
 #      removed sections are dropped from every locale's Settings.strings.
+#  10. Batch 5 (startup + source loading, final-tree semantics): cached
+#      generation-marked minimuxer startup task shared by concurrent
+#      callers, 30s wait bound clearing the cache on success/failure/
+#      timeout, invalidateStalledStartup on recovery; post-start
+#      fetchUDID(forceLive:) live check dropped, needsPairingPrompt now
+#      driven by minimuxerStart success / invalidPairing failure
+#      (isMinimuxerPairingFile helper in MinimuxerWrapper);
+#      ensureMinimuxerStarted 3.5s bounded-probe short-circuit wired into
+#      the boot sequence and PipelineRunner (cellular mode keeps its
+#      data-toggle gate); 600ms refresh-all deeplink delay removed;
+#      updateSourcesResult starts .success and updateAllSources only
+#      shows loading when the library has no apps yet (bae5b123). Source
+#      fetch timeout (AppConstants.Sources.fetchTimeout = 3.0 in
+#      FetchSource/UpdateKnownSources) already exists in the community
+#      base, and EMProxy start stays awaited inside the detached startup
+#      task as in the fork's final form, so neither needs a hunk here.
 # The former tiered portal fallback patch is dropped: GetMoreRAM's
 # free-team fallback in FetchProvisioningProfilesOperation supersedes it.
 
@@ -145,6 +161,7 @@ apply_patch "$TARGET_DIR" sidestore-batch1-paid-certificate.patch
 apply_patch "$TARGET_DIR" sidestore-batch2-pages.patch
 apply_patch "$TARGET_DIR" sidestore-batch3-behavior.patch
 apply_patch "$TARGET_DIR" sidestore-batch4-appearance-i18n.patch
+apply_patch "$TARGET_DIR" sidestore-batch5-startup-sources.patch
 
 echo "==> Verifying applied diffs"
 git -C "$TARGET_DIR/Dependencies/SideSign" diff --stat
